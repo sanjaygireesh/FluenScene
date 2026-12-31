@@ -1,11 +1,15 @@
 @file:OptIn(ExperimentalMaterial3Api::class)
 package com.app.fluenscene
+import kotlinx.coroutines.withTimeoutOrNull
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.unit.Density
 import android.Manifest
 import android.app.Activity
 import android.app.PictureInPictureParams
+import android.content.ActivityNotFoundException
 import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
@@ -58,6 +62,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Launch
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -86,6 +92,8 @@ import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
@@ -98,9 +106,13 @@ import androidx.core.util.Consumer
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
-import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.text.CueGroup
@@ -111,25 +123,23 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
+import com.google.android.gms.auth.api.signin.GoogleSignInStatusCodes
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
+import com.google.firebase.FirebaseNetworkException
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.GoogleAuthProvider
-import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.SetOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaTypeOrNull
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.security.MessageDigest
-import java.util.concurrent.TimeUnit
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -185,22 +195,33 @@ val db by lazy { FirebaseFirestore.getInstance() }
 
 // SECURE FINGERPRINT
 fun getUserIdFingerprint(): String {
-    val email = auth.currentUser?.email ?: auth.currentUser?.uid ?: return ""
+    val email = auth.currentUser?.email ?: auth.currentUser?.uid ?: return if (GuestSession.isActive) GUEST_ID else ""
     val bytes = MessageDigest.getInstance("SHA-256").digest(email.toByteArray())
     return bytes.joinToString("") { "%02x".format(it) }
 }
 
+private val FluenSceneColors = darkColorScheme(
+    primary = FluenSceneGreenSolid,
+    onPrimary = Color.Black,
+    background = Color(0xFF04140C),
+    surface = Color(0xFF0B1410),
+    onSurface = Color.White,
+    surfaceContainer = Color(0xFF16211C)
+)
+
 class MainActivity : ComponentActivity() {
+    private var incomingVideo by mutableStateOf<Uri?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installAppCheck()
+        AiConfig.refresh()
         enableEdgeToEdge()
 
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
 
-        var intentUri: Uri? = null
-        if (intent?.action == Intent.ACTION_VIEW) {
-            intentUri = intent.data
-        }
+        GuestSession.restore(this)
+        if (savedInstanceState == null) takeVideoFrom(intent)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes.layoutInDisplayCutoutMode =
@@ -217,13 +238,23 @@ class MainActivity : ComponentActivity() {
             )
 
             CompositionLocalProvider(LocalDensity provides fontScaleLockedDensity) {
-                MaterialTheme {
+                MaterialTheme(colorScheme = FluenSceneColors) {
                     Box(modifier = Modifier.fillMaxSize().background(Color(0xFF0A0F0D))) {
-                        FluenSceneApp(intentUri)
+                        FluenSceneApp(incomingVideo, onIncomingVideoOpened = { incomingVideo = null })
                     }
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        takeVideoFrom(intent)
+    }
+
+    private fun takeVideoFrom(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_VIEW) incomingVideo = intent.data
     }
 
     override fun onUserLeaveHint() {
@@ -232,7 +263,11 @@ class MainActivity : ComponentActivity() {
             val params = PictureInPictureParams.Builder()
                 .setAspectRatio(Rational(16, 9))
                 .build()
-            enterPictureInPictureMode(params)
+            try {
+                enterPictureInPictureMode(params)
+            } catch (e: IllegalStateException) {
+                // Picture-in-picture is switched off or unsupported on this phone.
+            }
         }
     }
 }
@@ -273,7 +308,43 @@ fun launchGroqConsole(context: Context) {
 }
 
 @Composable
+fun FreeAiCard(isOn: Boolean, onChange: (Boolean) -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Color(0xFF0B1410), RoundedCornerShape(16.dp))
+            .border(1.dp, Color(0xFF162A20), RoundedCornerShape(16.dp))
+            .padding(20.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth().toggleable(value = isOn, role = Role.Switch, onValueChange = onChange)
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                Text("Free AI", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp, fontFamily = Jakarta)
+                Text("I am 18 or older. Turn on AI.", color = FluenSceneGreenSolid, fontSize = 13.sp, fontFamily = Jakarta, modifier = Modifier.padding(top = 4.dp))
+            }
+            Switch(
+                checked = isOn, onCheckedChange = null,
+                colors = SwitchDefaults.colors(checkedTrackColor = FluenSceneGreenSolid, checkedThumbColor = Color.Black)
+            )
+        }
+        Text(
+            "Explains subtitles, picks movies and makes subtitles. No key or extra account needed.\n\nSubtitle lines, spoken test answers and video audio you choose to use with AI are sent to Google Gemini. Google may use them to improve its products, and people may review them.",
+            color = Color.Gray, fontSize = 13.sp, lineHeight = 20.sp, fontFamily = Jakarta, modifier = Modifier.padding(top = 12.dp)
+        )
+    }
+}
+
+@Composable
 fun ApiKeySetupCard(apiKey: String, onKeyChange: (String) -> Unit, context: Context = LocalContext.current) {
+    var isOpen by remember { mutableStateOf(apiKey.isNotBlank()) }
+    if (!isOpen) {
+        TextButton(onClick = { isOpen = true }) {
+            Text("Advanced: use my own Groq key", color = Color.Gray, fontSize = 13.sp, fontFamily = Jakarta)
+        }
+        return
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -282,7 +353,7 @@ fun ApiKeySetupCard(apiKey: String, onKeyChange: (String) -> Unit, context: Cont
             .padding(20.dp)
     ) {
         Text(
-            text = "Connect Your AI Engine",
+            text = "Your Own Groq Key (Optional)",
             color = Color.White,
             fontWeight = FontWeight.Bold,
             fontSize = 16.sp,
@@ -290,7 +361,7 @@ fun ApiKeySetupCard(apiKey: String, onKeyChange: (String) -> Unit, context: Cont
         )
         Spacer(modifier = Modifier.height(12.dp))
         Text(
-            text = "FluenScene is 100% free and open. To power the AI translations, simply link your own Groq account. It takes 30 seconds:\n\n1. Tap the button below to open Groq Console.\n2. Log in with your Google account.\n3. Click 'Create API Key'.\n4. Copy the key and paste it below.",
+            text = "With your own key, AI runs on your Groq account instead of the free daily allowance:\n\n1. Tap the button below to open Groq.\n2. Sign in with Google.\n3. Tap 'Create API Key' and copy it.\n4. Paste it here.",
             color = Color.Gray,
             fontSize = 13.sp,
             lineHeight = 20.sp,
@@ -305,7 +376,7 @@ fun ApiKeySetupCard(apiKey: String, onKeyChange: (String) -> Unit, context: Cont
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(8.dp)
         ) {
-            Icon(Icons.Filled.Launch, contentDescription = null, tint = FluenSceneGreenSolid, modifier = Modifier.size(18.dp))
+            Icon(Icons.AutoMirrored.Filled.Launch, contentDescription = null, tint = FluenSceneGreenSolid, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(8.dp))
             Text("1. Generate Key on Groq", color = Color.White, fontFamily = Jakarta)
         }
@@ -314,7 +385,7 @@ fun ApiKeySetupCard(apiKey: String, onKeyChange: (String) -> Unit, context: Cont
 
         OutlinedTextField(
             value = apiKey,
-            onValueChange = onKeyChange,
+            onValueChange = { onKeyChange(it.trim()) },
             label = { Text("2. Paste your gsk_... key here", color = Color.Gray) },
             textStyle = TextStyle(color = Color.White, fontFamily = Jakarta),
             colors = OutlinedTextFieldDefaults.colors(
@@ -323,8 +394,34 @@ fun ApiKeySetupCard(apiKey: String, onKeyChange: (String) -> Unit, context: Cont
             ),
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done)
+            visualTransformation = if (looksLikeGroqKey(apiKey)) PasswordVisualTransformation() else VisualTransformation.None,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done)
         )
+
+        // Checked against Groq as soon as a complete key is pasted.
+        var keyStatus by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+        LaunchedEffect(apiKey) {
+            keyStatus = null
+            if (apiKey.isBlank()) return@LaunchedEffect
+            if (!looksLikeGroqKey(apiKey)) {
+                delay(800)
+                keyStatus = false to "A Groq key starts with gsk_ and is longer than this."
+                return@LaunchedEffect
+            }
+            delay(600)
+            keyStatus = try {
+                GroqClient.checkKey(apiKey)
+                true to "Key works. You're connected."
+            } catch (e: AiException) {
+                false to (e.message ?: "The key could not be checked.")
+            }
+        }
+        keyStatus?.let { (works, message) ->
+            Text(
+                message, color = if (works) FluenSceneGreenSolid else Color(0xFFFFB4A9), fontSize = 13.sp, lineHeight = 18.sp,
+                fontFamily = Jakarta, modifier = Modifier.padding(top = 10.dp)
+            )
+        }
     }
 }
 
@@ -345,30 +442,29 @@ fun AmbientGreenGlow() {
 }
 
 @Composable
-fun FluenSceneApp(intentUri: Uri? = null) {
+fun FluenSceneApp(incomingVideo: Uri? = null, onIncomingVideoOpened: () -> Unit = {}) {
     val context = LocalContext.current
-    val coroutineScope = rememberCoroutineScope()
     var currentScreen by remember {
-        mutableStateOf(if (auth.currentUser == null) "login" else "check_setup")
+        mutableStateOf(if (getUserIdFingerprint().isEmpty()) "login" else "check_setup")
     }
 
     var isReturningUser by remember { mutableStateOf(false) }
 
     var activePlaylist by remember { mutableStateOf<List<Uri>?>(null) }
     var activeStartIndex by remember { mutableIntStateOf(0) }
-    var selectedFolder by remember { mutableStateOf<String?>(null) }
-    var pendingIntentUri by remember { mutableStateOf(intentUri) }
 
-    BackHandler(enabled = activePlaylist != null || selectedFolder != null) {
-        if (activePlaylist != null) {
-            activePlaylist = null
-        } else if (selectedFolder != null) {
-            selectedFolder = null
-        }
+    fun openVideo(uri: Uri) {
+        activeStartIndex = 0
+        activePlaylist = listOf(uri)
     }
 
+    // Both can be opened from Settings once setup is finished; Back then returns home.
+    BackHandler(
+        enabled = currentScreen in listOf("login", "quiz") && LearnerStore.isSetupDone(context, getUserIdFingerprint())
+    ) { currentScreen = "home" }
+
     when (currentScreen) {
-        "login" -> GoogleSignInScreen(onSignInSuccess = { currentScreen = "check_setup" })
+        "login" -> GoogleSignInScreen(onSignedIn = { currentScreen = "check_setup" })
         "check_setup" -> {
             LaunchedEffect(Unit) {
                 val userId = getUserIdFingerprint()
@@ -377,30 +473,21 @@ fun FluenSceneApp(intentUri: Uri? = null) {
                     return@LaunchedEffect
                 }
 
-                val hasLocalKey = UserPreferences.getApiKey(context, userId).startsWith("gsk_")
+                if (LearnerStore.isSetupDone(context, userId)) {
+                    currentScreen = "home"
+                    return@LaunchedEffect
+                }
 
-                try {
-                    val doc = db.collection("users").document(userId).get().await()
-                    val status = doc.getString("accountStatus")
-
-                    if (doc.exists() && status == "active") {
-                        if (hasLocalKey) {
-                            currentScreen = "home"
-                        } else {
-                            isReturningUser = true
-                            currentScreen = "setup_region"
-                        }
-                    } else {
-                        isReturningUser = false
-                        currentScreen = "setup_region"
-                    }
-                } catch (e: Exception) {
-                    if (hasLocalKey) {
-                        currentScreen = "home"
-                    } else {
-                        isReturningUser = true
-                        currentScreen = "setup_region"
-                    }
+                val hasCloudProfile = LearnerStore.syncFromCloud(context, userId)
+                val isConfigured = looksLikeGroqKey(UserPreferences.getApiKey(context, userId)) ||
+                    UserPreferences.getSavedRegion(context, userId).isNotBlank()
+                if (hasCloudProfile != false && isConfigured) {
+                    // Set up on an earlier version of the app.
+                    LearnerStore.setSetupDone(context, userId)
+                    currentScreen = "home"
+                } else {
+                    isReturningUser = hasCloudProfile != false
+                    currentScreen = "setup_region"
                 }
             }
 
@@ -437,322 +524,106 @@ fun FluenSceneApp(intentUri: Uri? = null) {
             isReturningUser = isReturningUser,
             onRegionSaved = {
                 if (isReturningUser) {
+                    LearnerStore.setSetupDone(context, getUserIdFingerprint())
                     currentScreen = "home"
                 } else {
                     currentScreen = "quiz"
                 }
             }
         )
-// Inside AIQuizScreen onQuizFinished callback:
         "quiz" -> AIQuizScreen(onQuizFinished = { calculatedFluency ->
             val userId = getUserIdFingerprint()
-            coroutineScope.launch {
-                try {
-                    val docRef = db.collection("users").document(userId)
-                    val userData = mapOf(
-                        "email" to auth.currentUser?.email,
-                        "fluencyLevel" to calculatedFluency,
-                        "totalTranslationsRequested" to 0,
-                        "learningSeconds" to 0L,
-                        "accountStatus" to "active"
-                    )
-                    // Use set() without merge so any stale data is completely overwritten
-                    docRef.set(userData).await()
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
-                currentScreen = "home"
-            }
+            LearnerStore.setLevel(context, userId, calculatedFluency)
+            LearnerStore.setSetupDone(context, userId)
+            currentScreen = "home"
         })
 
-        "settings" -> SettingsScreen(onNavigateBack = { currentScreen = "home" })
+        "phrasebook" -> PhrasebookScreen(onNavigateBack = { currentScreen = "home" })
+        "settings" -> SettingsScreen(
+            onNavigateBack = { currentScreen = "home" },
+            onSignInRequested = { currentScreen = "login" },
+            onRetakeTest = { currentScreen = "quiz" }
+        )
         "home" -> {
-            LaunchedEffect(pendingIntentUri) {
-                if (pendingIntentUri != null) {
-                    activePlaylist = listOf(pendingIntentUri!!)
-                    activeStartIndex = 0
-                    pendingIntentUri = null
+            LaunchedEffect(incomingVideo) {
+                if (incomingVideo != null) {
+                    openVideo(incomingVideo)
+                    onIncomingVideoOpened()
                 }
             }
 
             val videoPickerLauncher = rememberLauncherForActivityResult(
-                contract = ActivityResultContracts.GetContent()
+                contract = ActivityResultContracts.OpenDocument()
             ) { uri: Uri? ->
                 if (uri != null) {
-                    activePlaylist = listOf(uri)
-                    activeStartIndex = 0
+                    // Lasting access is what lets "Continue Watching" reopen the file later.
+                    try {
+                        context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    } catch (e: SecurityException) {
+                    }
+                    openVideo(uri)
                 }
             }
 
             if (activePlaylist == null) {
                 HomeScreenDashboard(
                     onSettingsClicked = { currentScreen = "settings" },
-                    onOpenFileClicked = { videoPickerLauncher.launch("video/*") }
+                    onOpenFileClicked = { videoPickerLauncher.launch(arrayOf("video/*")) },
+                    onRecentClicked = { openVideo(it) },
+                    onPhrasebookClicked = { currentScreen = "phrasebook" }
                 )
             } else {
-                VideoPlayerScreen(
-                    playlist = activePlaylist!!,
-                    startIndex = activeStartIndex,
-                    onDismissPlayer = { activePlaylist = null },
-                    userId = getUserIdFingerprint()
-                )
-            }
-        }
-    }
-    }
-@Composable
-fun HomeScreenDashboard(onSettingsClicked: () -> Unit, onOpenFileClicked: () -> Unit) {
-    val context = LocalContext.current
-    val userId = remember { getUserIdFingerprint() }
-
-    var fluencyLevel by remember { mutableIntStateOf(1) }
-    var translationsCount by remember { mutableIntStateOf(0) }
-    var learningSeconds by remember { mutableLongStateOf(0L) }
-
-    var movieRecs by remember { mutableStateOf<List<MovieRec>>(emptyList()) }
-    var isLoadingRecs by remember { mutableStateOf(true) }
-    var showRateUsDialog by remember { mutableStateOf(UserPreferences.shouldShowRateUs(context, userId)) }
-
-    LaunchedEffect(userId) {
-        try {
-            val doc = db.collection("users").document(userId).get().await()
-            fluencyLevel = doc.getLong("fluencyLevel")?.toInt() ?: 1
-            translationsCount = doc.getLong("totalTranslationsRequested")?.toInt() ?: 0
-            learningSeconds = doc.getLong("learningSeconds") ?: 0L
-
-            val apiKey = UserPreferences.getApiKey(context, userId)
-            if (apiKey.startsWith("gsk_")) {
-                val randomGenres = listOf("Sci-Fi", "Comedy", "Thriller", "Mystery", "Action", "Romance", "Animation").shuffled().take(2).joinToString(" and ")
-                val randomSeed = (1..10000).random()
-
-                val prompt = """
-    You are an expert ESL movie curriculum designer. The learner's English fluency is $fluencyLevel out of 10.
-    Recommend exactly 3 movies.
-    
-    RULES:
-    1. NEVER recommend: The Shawshank Redemption, The Pursuit of Happyness, The Grand Budapest Hotel, Forrest Gump, The Intern.
-    2. Focus on these genres for this request: $randomGenres. (Seed: $randomSeed)
-    3. Match vocabulary difficulty strictly to level $fluencyLevel.
-    
-    Return strictly a raw JSON array of objects without markdown formatting. 
-    Format: [{"title": "Movie Name", "genre": "Genre", "reason": "Explain why the vocabulary and speech speed fits this exact level."}]
-""".trimIndent()
-                val rawResponse = generateTextFromGroq(prompt, context)
-                val cleanJson = rawResponse.substringAfter("[").substringBeforeLast("]")
-                if (cleanJson.isNotBlank()) {
-                    val jsonArray = JSONArray("[$cleanJson]")
-                    val recs = mutableListOf<MovieRec>()
-                    for (i in 0 until jsonArray.length()) {
-                        val obj = jsonArray.getJSONObject(i)
-                        recs.add(MovieRec(
-                            title = obj.optString("title", "Unknown"),
-                            genre = obj.optString("genre", "Movie"),
-                            reason = obj.optString("reason", "Great for learning.")
-                        ))
-                    }
-                    movieRecs = recs
-                }
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-        } finally {
-            isLoadingRecs = false
-        }
-    }
-
-    Box(modifier = Modifier.fillMaxSize().background(Color(0xFF04140C))) {
-        AmbientGreenGlow()
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 24.dp)
-                .systemBarsPadding()
-                .verticalScroll(rememberScrollState()),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 24.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text("FluenScene Dashboard", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White, fontFamily = Comfortaa, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(auth.currentUser?.email ?: "Learner", style = TextStyle(brush = FluenSceneGradient), fontSize = 14.sp, fontFamily = Jakarta)
-                }
-                IconButton(onClick = onSettingsClicked, modifier = Modifier.background(Color(0xFF162A20), CircleShape)) {
-                    Icon(imageVector = Icons.Default.Settings, contentDescription = "Settings", tint = FluenSceneGreenSolid, modifier = Modifier.size(24.dp))
-                }
-            }
-
-            Card(
-                modifier = Modifier.fillMaxWidth().clickable { onOpenFileClicked() },
-                colors = CardDefaults.cardColors(containerColor = FluenSceneGreenSolid),
-                shape = RoundedCornerShape(20.dp)
-            ) {
-                Row(
-                    modifier = Modifier.padding(24.dp).fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Open Video File", color = Color.Black, fontWeight = FontWeight.Black, fontSize = 20.sp, fontFamily = Jakarta)
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text("Select a local movie to start learning with AI subtitles.", color = Color.Black.copy(alpha=0.7f), fontSize = 13.sp, fontFamily = Jakarta)
-                    }
-                    Box(modifier = Modifier.size(48.dp).background(Color.Black.copy(alpha=0.1f), CircleShape), contentAlignment = Alignment.Center) {
-                        Icon(Icons.Filled.FolderOpen, contentDescription = null, tint = Color.Black, modifier = Modifier.size(28.dp))
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(32.dp))
-
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                DashboardStatCard(
-                    modifier = Modifier.weight(1f),
-                    title = "Fluency Level",
-                    value = "$fluencyLevel/10",
-                    icon = Icons.Filled.TrendingUp
-                )
-                DashboardStatCard(
-                    modifier = Modifier.weight(1f),
-                    title = "Hours Learned",
-                    value = String.format("%.1f", learningSeconds / 3600f),
-                    icon = Icons.Filled.Timer
-                )
-            }
-            Spacer(modifier = Modifier.height(16.dp))
-            DashboardStatCard(
-                modifier = Modifier.fillMaxWidth(),
-                title = "Total AI Translations Requested",
-                value = translationsCount.toString(),
-                icon = Icons.Filled.Translate
-            )
-
-            Spacer(modifier = Modifier.height(40.dp))
-
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("AI Movie Picks for Level $fluencyLevel", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold, fontFamily = Comfortaa)
-                Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = FluenSceneGreenSolid)
-            }
-            Spacer(modifier = Modifier.height(16.dp))
-
-            if (isLoadingRecs) {
-                Box(modifier = Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = FluenSceneGreenSolid, modifier = Modifier.size(32.dp))
-                }
-            } else if (movieRecs.isEmpty()) {
-                Text("Add your Groq API Key in settings to get dynamic recommendations.", color = Color.Gray, fontSize = 13.sp, fontFamily = Jakarta, textAlign = TextAlign.Center, modifier = Modifier.padding(16.dp))
-            } else {
-                LazyRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    items(movieRecs) { rec ->
-                        Card(
-                            modifier = Modifier.width(260.dp).height(IntrinsicSize.Max),
-                            colors = CardDefaults.cardColors(containerColor = Color(0xFF0B1410)),
-                            shape = RoundedCornerShape(16.dp),
-                            border = BorderStroke(1.dp, Color(0xFF162A20))
-                        ) {
-                            Column(modifier = Modifier.padding(16.dp)) {
-                                Text(rec.title, color = FluenSceneGreenSolid, fontWeight = FontWeight.Bold, fontSize = 16.sp, fontFamily = Jakarta, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(rec.genre, color = Color.Gray, fontSize = 12.sp, fontFamily = Jakarta, modifier = Modifier.padding(bottom = 8.dp))
-                                Text(rec.reason, color = Color.White.copy(alpha=0.9f), fontSize = 13.sp, fontFamily = Jakarta, lineHeight = 18.sp)
-                            }
-                        }
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(40.dp))
-        }
-
-        // Rate Us Dialog rendered cleanly on Dashboard
-        if (showRateUsDialog) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.7f))
-                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {},
-                contentAlignment = Alignment.Center
-            ) {
-                Column(
-                    modifier = Modifier
-                        .width(320.dp)
-                        // Make it solid dark with a subtle green border
-                        .background(Color(0xFF0B1410), RoundedCornerShape(32.dp))
-                        .border(1.dp, Color(0xFF162A20), RoundedCornerShape(32.dp))
-                        .padding(32.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Icon(Icons.Filled.Star, contentDescription = null, tint = Color(0xFFFFD700), modifier = Modifier.size(48.dp))
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    Text("Enjoying FluenScene?", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold, fontFamily = Comfortaa)
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    Text(
-                        "You've completed 5 AI translations! If this app is helping you learn, please take 10 seconds to rate us 5 stars. It keeps the app free!",
-                        color = Color.White.copy(alpha = 0.8f), fontSize = 14.sp, textAlign = TextAlign.Center, fontFamily = Jakarta, lineHeight = 20.sp
+                BackHandler { activePlaylist = null }
+                // A new file opened from outside gets a fresh player.
+                key(activePlaylist) {
+                    VideoPlayerScreen(
+                        playlist = activePlaylist!!,
+                        startIndex = activeStartIndex,
+                        onDismissPlayer = { activePlaylist = null },
+                        userId = getUserIdFingerprint()
                     )
-                    Spacer(modifier = Modifier.height(24.dp))
-
-                    Button(
-                        onClick = {
-                            showRateUsDialog = false
-                            UserPreferences.setShouldShowRateUs(context, userId, false)
-                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=${context.packageName}"))
-                            try { context.startActivity(intent) }
-                            catch (e: Exception) { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=${context.packageName}"))) }
-                        },
-                        modifier = Modifier.fillMaxWidth().height(50.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = FluenSceneGreenSolid),
-                        shape = RoundedCornerShape(16.dp)
-                    ) {
-                        Text("Rate 5 Stars", color = Color.Black, fontWeight = FontWeight.Bold, fontFamily = Jakarta)
-                    }
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    TextButton(onClick = {
-                        showRateUsDialog = false
-                        UserPreferences.setShouldShowRateUs(context, userId, false)
-                    }) {
-                        Text("Maybe Later", color = Color.White.copy(alpha = 0.5f), fontFamily = Jakarta)
-                    }
                 }
             }
         }
     }
-}
-@Composable
-fun DashboardStatCard(modifier: Modifier, title: String, value: String, icon: ImageVector) {
-    // Replaced standard Card with liquidGlass Box
-    Box(
-        modifier = modifier.liquidGlass(RoundedCornerShape(20.dp))
-    ) {
-        Column(modifier = Modifier.padding(20.dp)) {
-            Icon(icon, contentDescription = null, tint = FluenSceneGreenSolid, modifier = Modifier.size(28.dp))
-            Spacer(modifier = Modifier.height(16.dp))
-            Text(value, color = Color.White, fontWeight = FontWeight.Black, fontSize = 26.sp, fontFamily = Jakarta)
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(title, color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp, fontFamily = Jakarta)
-        }
     }
+/** Null means the learner closed the account picker, which needs no message. */
+fun signInMessage(error: Exception?): String? = when {
+    error is ApiException && error.statusCode == GoogleSignInStatusCodes.SIGN_IN_CANCELLED -> null
+    error is ApiException && error.statusCode == CommonStatusCodes.CANCELED -> null
+    error is FirebaseNetworkException ||
+        (error is ApiException && error.statusCode == CommonStatusCodes.NETWORK_ERROR) ->
+        "No internet connection. Check it and try again."
+    error is ApiException -> "Google sign-in failed (code ${error.statusCode}). Update Google Play services and try again."
+    else -> "Sign-in did not finish. Try again."
 }
 
-
 @Composable
-fun GoogleSignInScreen(onSignInSuccess: () -> Unit) {
+fun GoogleSignInScreen(onSignedIn: () -> Unit) {
     val context = LocalContext.current
+    var isSigningIn by remember { mutableStateOf(false) }
+    var signInError by remember { mutableStateOf<String?>(null) }
+
+    fun fail(message: String?) {
+        isSigningIn = false
+        signInError = message
+    }
+
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        val task = GoogleSignIn.getSignedInAccountFromIntent(result.data)
         try {
-            val account = task.getResult(Exception::class.java)
+            val account = GoogleSignIn.getSignedInAccountFromIntent(result.data).getResult(ApiException::class.java)
             val credential = GoogleAuthProvider.getCredential(account.idToken, null)
-            auth.signInWithCredential(credential).addOnCompleteListener { onSignInSuccess() }
-        } catch (e: Exception) { e.printStackTrace() }
+            auth.signInWithCredential(credential).addOnCompleteListener { task ->
+                if (task.isSuccessful) {
+                    GuestSession.migrateTo(context, getUserIdFingerprint())
+                    onSignedIn()
+                } else {
+                    fail(signInMessage(task.exception))
+                }
+            }
+        } catch (e: ApiException) {
+            fail(signInMessage(e))
+        }
     }
 
     val infiniteTransition = rememberInfiniteTransition(label = "LoginTransition")
@@ -834,8 +705,7 @@ fun GoogleSignInScreen(onSignInSuccess: () -> Unit) {
 
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.fillMaxSize().systemBarsPadding().padding(horizontal = 24.dp),
-            verticalArrangement = Arrangement.Center
+            modifier = Modifier.align(Alignment.Center).fillMaxWidth().systemBarsPadding().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 16.dp)
         ) {
             Text(
                 text = "FluenScene",
@@ -852,18 +722,28 @@ fun GoogleSignInScreen(onSignInSuccess: () -> Unit) {
 
             Text("Master English through Cinema", color = Color.Gray, fontFamily = Jakarta, fontSize = 18.sp)
 
-            Spacer(modifier = Modifier.height(64.dp))
+            Spacer(modifier = Modifier.height(48.dp))
 
             Row(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Max), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                FeatureCard(modifier = Modifier.weight(1f).fillMaxHeight(), icon = Icons.Filled.Movie, title = "Learn Naturally", desc = "Real conversations from real movies")
+                FeatureCard(modifier = Modifier.weight(1f).fillMaxHeight(), icon = Icons.Filled.Movie, title = "Learn Naturally", desc = "Real talk from real movies")
                 FeatureCard(modifier = Modifier.weight(1f).fillMaxHeight(), icon = Icons.Filled.ChatBubble, title = "Build Fluency", desc = "Improve listening, speaking & more")
                 FeatureCard(modifier = Modifier.weight(1f).fillMaxHeight(), icon = Icons.Filled.Star, title = "Track Progress", desc = "Personalized insights that motivate")
             }
 
-            Spacer(modifier = Modifier.height(56.dp))
+            Spacer(modifier = Modifier.height(40.dp))
+
+            signInError?.let { message ->
+                Text(
+                    message, color = Color(0xFFFFB4A9), fontSize = 14.sp, lineHeight = 20.sp, fontFamily = Jakarta, textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(0.9f).padding(bottom = 16.dp)
+                )
+            }
 
             Button(
+                enabled = !isSigningIn,
                 onClick = {
+                    isSigningIn = true
+                    signInError = null
                     val gso = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
                         .requestIdToken("232965060388-ltj3mp9q0pgqjc1lhq7j88rfl3d64f6e.apps.googleusercontent.com")
                         .requestEmail()
@@ -871,20 +751,36 @@ fun GoogleSignInScreen(onSignInSuccess: () -> Unit) {
                     val googleSignInClient = GoogleSignIn.getClient(context, gso)
                     launcher.launch(googleSignInClient.signInIntent)
                 },
-                colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent),
+                colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent, disabledContainerColor = Color.Transparent),
                 contentPadding = PaddingValues(),
                 modifier = Modifier.fillMaxWidth(0.9f).height(60.dp).background(FluenSceneGradient, RoundedCornerShape(30.dp))
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
-                    Box(modifier = Modifier.size(28.dp).background(Color.White, CircleShape), contentAlignment = Alignment.Center) {
-                        Text("G", color = Color.Black, fontWeight = FontWeight.Black, fontSize = 18.sp, fontFamily = Jakarta)
+                    if (isSigningIn) {
+                        CircularProgressIndicator(color = Color.Black, strokeWidth = 3.dp, modifier = Modifier.size(28.dp))
+                    } else {
+                        Box(modifier = Modifier.size(28.dp).background(Color.White, CircleShape), contentAlignment = Alignment.Center) {
+                            Text("G", color = Color.Black, fontWeight = FontWeight.Black, fontSize = 18.sp, fontFamily = Jakarta)
+                        }
                     }
                     Spacer(modifier = Modifier.width(12.dp))
-                    Text("Sign in with Google", color = Color.Black, fontWeight = FontWeight.Bold, fontFamily = Jakarta, fontSize = 18.sp)
+                    Text(if (isSigningIn) "Signing in..." else "Sign in with Google", color = Color.Black, fontWeight = FontWeight.Bold, fontFamily = Jakarta, fontSize = 18.sp)
                 }
             }
 
-            Spacer(modifier = Modifier.height(48.dp))
+            Spacer(modifier = Modifier.height(12.dp))
+
+            TextButton(
+                enabled = !isSigningIn,
+                onClick = {
+                    GuestSession.start(context)
+                    onSignedIn()
+                }
+            ) {
+                Text("Continue without an account", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold, fontFamily = Jakarta)
+            }
+
+            Spacer(modifier = Modifier.height(24.dp))
 
             val privacyUrl = "https://sanjaygireesh.github.io/fluenscene-privacy/"
             Row(
@@ -936,9 +832,10 @@ fun FeatureCard(modifier: Modifier, icon: ImageVector, title: String, desc: Stri
 fun SetupRegionScreen(isReturningUser: Boolean = false, onRegionSaved: () -> Unit) {
     val context = LocalContext.current
     val userId = remember { getUserIdFingerprint() }
-    var regionText by remember(userId) { mutableStateOf("") }
+    var regionText by remember(userId) { mutableStateOf(UserPreferences.getSavedRegion(context, userId)) }
+    val canContinue = regionText.isNotBlank()
     var expanded by remember(userId) { mutableStateOf(false) }
-    var apiKeyInput by remember(userId) { mutableStateOf(UserPreferences.getApiKey(context, userId)) }
+    var isFreeAiOn by remember(userId) { mutableStateOf(UserPreferences.isFreeAiOn(context, userId)) }
 
     Box(modifier = Modifier.fillMaxSize().background(Color(0xFF0A0A0A))) {
         AmbientGreenGlow()
@@ -976,7 +873,7 @@ fun SetupRegionScreen(isReturningUser: Boolean = false, onRegionSaved: () -> Uni
                     onValueChange = {},
                     readOnly = true,
                     enabled = false,
-                    label = { Text("Search your State / Country") },
+                    label = { Text("Your state or country") },
                     trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
                     colors = OutlinedTextFieldDefaults.colors(
                         disabledTextColor = Color.White,
@@ -984,7 +881,7 @@ fun SetupRegionScreen(isReturningUser: Boolean = false, onRegionSaved: () -> Uni
                         disabledLabelColor = Color.Gray,
                         disabledTrailingIconColor = Color.White
                     ),
-                    modifier = Modifier.menuAnchor().fillMaxWidth().clickable { expanded = true }
+                    modifier = Modifier.menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable).fillMaxWidth().clickable { expanded = true }
                 )
                 ExposedDropdownMenu(
                     expanded = expanded,
@@ -1002,14 +899,10 @@ fun SetupRegionScreen(isReturningUser: Boolean = false, onRegionSaved: () -> Uni
 
             Spacer(modifier = Modifier.height(32.dp))
 
-            ApiKeySetupCard(
-                apiKey = apiKeyInput,
-                onKeyChange = {
-                    apiKeyInput = it
-                    UserPreferences.saveApiKey(context, userId, it)
-                },
-                context = context
-            )
+            FreeAiCard(isFreeAiOn) {
+                isFreeAiOn = it
+                UserPreferences.setFreeAiOn(context, userId, it)
+            }
 
             Spacer(modifier = Modifier.height(40.dp))
 
@@ -1019,17 +912,25 @@ fun SetupRegionScreen(isReturningUser: Boolean = false, onRegionSaved: () -> Uni
                     UserPreferences.saveRegion(context, userId, finalRegion)
                     onRegionSaved()
                 },
-                enabled = regionText.isNotBlank() && apiKeyInput.startsWith("gsk_"),
-                modifier = Modifier.fillMaxWidth().height(56.dp).clip(RoundedCornerShape(12.dp)).background(if (regionText.isNotBlank() && apiKeyInput.startsWith("gsk_")) FluenSceneGradient else Brush.linearGradient(listOf(Color(0xFF121212), Color(0xFF121212)))),
+                enabled = canContinue,
+                modifier = Modifier.fillMaxWidth().height(56.dp).clip(RoundedCornerShape(12.dp)).background(if (canContinue) FluenSceneGradient else Brush.linearGradient(listOf(Color(0xFF121212), Color(0xFF121212)))),
                 colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent, disabledContainerColor = Color.Transparent),
                 contentPadding = PaddingValues()
             ) {
                 Text(
                     text = if (isReturningUser) "Restore Account & Continue" else "Continue to Placement Test",
-                    color = if(regionText.isNotBlank() && apiKeyInput.startsWith("gsk_")) Color.Black else Color.DarkGray,
+                    color = if (canContinue) Color.Black else Color.DarkGray,
                     fontWeight = FontWeight.Bold,
                     fontFamily = Jakarta,
-                    letterSpacing = 2.sp
+                    letterSpacing = 1.sp
+                )
+            }
+
+            if (canContinue && !isFreeAiOn) {
+                Text(
+                    "You can turn on AI later in Settings. Until then videos and subtitles play, but AI explanations stay off.",
+                    color = Color.Gray, fontSize = 13.sp, lineHeight = 19.sp, textAlign = TextAlign.Center, fontFamily = Jakarta,
+                    modifier = Modifier.padding(top = 12.dp)
                 )
             }
 
@@ -1038,61 +939,33 @@ fun SetupRegionScreen(isReturningUser: Boolean = false, onRegionSaved: () -> Uni
     }
 }
 
-suspend fun generateDynamicQuiz(apiKey: String, context: Context): JSONArray? {
-    return withContext(Dispatchers.IO) {
-        val client = OkHttpClient.Builder()
-            .connectTimeout(30, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .build()
-
-        val url = "https://api.groq.com/openai/v1/chat/completions"
-        val jsonPayloadObject = JSONObject().apply {
-            put("model", "openai/gpt-oss-20b")
-            put("temperature", 0.2) // Lower temperature = more consistent, factual questions
-
-            val messagesArray = JSONArray().apply {
-                put(JSONObject().apply {
-                    put("role", "system")
-                    put("content", """
-                        You are a strict English Language Placement Examiner.
-                        Generate EXACTLY 15 multiple-choice questions testing Grammar, Vocabulary, and Natural Phrasing.
-                        
-                        RULES:
-                        1. EVERY question MUST have exactly ONE correct answer and 3 realistic distractors.
-                        2. NEVER ask conversational, subjective, or personal questions (e.g., "What is your name?", "What time is it?", "How are you?").
-                        3. NO True/False or Yes/No questions.
-                        4. Progression:
-                           - Q1 to Q5: Easy (Basic tense, simple vocabulary)
-                           - Q6 to Q10: Intermediate (Phrasal verbs, idioms, prepositions)
-                           - Q11 to Q15: Advanced (Inference, subtle grammar, nuance)
-                        
-                        OUTPUT FORMAT:
-                        Return ONLY a raw JSON array:
-                        [{"q": "Question text...", "options": ["Option A", "Option B", "Option C", "Option D"], "ans": 0}]
-                        'ans' is the 0-based index of the correct answer.
-                    """.trimIndent())
-                })
-                put(JSONObject().apply {
-                    put("role", "user")
-                    put("content", "Generate the 15 placement questions now.")
-                })
-            }
-            put("messages", messagesArray)
-        }
-
-        val body = jsonPayloadObject.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
-
-        try {
-            val request = Request.Builder().url(url).addHeader("Authorization", "Bearer $apiKey").post(body).build()
-            val response = client.newCall(request).execute()
-            val responseData = response.body?.string()
-
-            if (response.isSuccessful && responseData != null) {
-                val content = JSONObject(responseData).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
-                val cleanJson = content.substringAfter("[").substringBeforeLast("]")
-                JSONArray("[$cleanJson]")
-            } else { null }
-        } catch (e: Exception) { null }
+suspend fun generateDynamicQuiz(context: Context, userId: String): JSONArray? {
+    val system = """
+            You are a strict English Language Placement Examiner.
+            Generate EXACTLY 15 multiple-choice questions testing Grammar, Vocabulary, and Natural Phrasing.
+            
+            RULES:
+            1. EVERY question MUST have exactly ONE correct answer and 3 realistic distractors.
+            2. NEVER ask conversational, subjective, or personal questions (e.g., "What is your name?", "What time is it?", "How are you?").
+            3. NO True/False or Yes/No questions.
+            4. Progression:
+               - Q1 to Q5: Easy (Basic tense, simple vocabulary)
+               - Q6 to Q10: Intermediate (Phrasal verbs, idioms, prepositions)
+               - Q11 to Q15: Advanced (Inference, subtle grammar, nuance)
+            
+            OUTPUT FORMAT:
+            Return ONLY a raw JSON array:
+            [{"q": "Question text...", "options": ["Option A", "Option B", "Option C", "Option D"], "ans": 0}]
+            'ans' is the 0-based index of the correct answer.
+    """.trimIndent()
+    return try {
+        // Lower temperature = more consistent, factual questions
+        val content = AiEngine.chat(context, userId, "Generate the 15 placement questions now.", system, temperature = 0.2)
+        JSONArray("[" + content.substringAfter("[").substringBeforeLast("]") + "]")
+    } catch (e: AiException) {
+        null
+    } catch (e: JSONException) {
+        null
     }
 }
 
@@ -1104,7 +977,6 @@ fun AIQuizScreen(onQuizFinished: (Int) -> Unit) {
     var correctAnswers by remember { mutableIntStateOf(0) }
 
     var isProcessingQuiz by remember { mutableStateOf(false) }
-    var isServerWaking by remember { mutableStateOf(false) }
     var isVoiceStage by remember { mutableStateOf(false) }
     var mcqScore by remember { mutableStateOf(5) }
 
@@ -1115,26 +987,17 @@ fun AIQuizScreen(onQuizFinished: (Int) -> Unit) {
     val coroutineScope = rememberCoroutineScope()
 
     val selectedVoicePrompt by remember { mutableStateOf(dynamicVoicePrompts.random()) }
-    val apiKey = remember { UserPreferences.getApiKey(context, getUserIdFingerprint()) }
-
-    LaunchedEffect(isProcessingQuiz) {
-        if (isProcessingQuiz) {
-            delay(4000)
-            isServerWaking = true
-        } else {
-            isServerWaking = false
-        }
-    }
+    val userId = remember { getUserIdFingerprint() }
 
     val speechLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            val spokenText = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.get(0) ?: ""
+            val spokenText = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull() ?: ""
             isProcessingQuiz = true
 
             coroutineScope.launch(Dispatchers.IO) {
                 try {
                     val prompt = "You are an expert English speech evaluator. Prompt asked: '$selectedVoicePrompt'. User spoke: '$spokenText'. Evaluate their fluency, grammar, and vocabulary strictly on a 1-10 scale. Return ONLY a JSON object: {\"score\": <integer 1-10>, \"feedback\": \"<1 concise sentence providing specific feedback on their phrasing>\"}. Return ONLY raw JSON without markdown."
-                    val evaluationResponse = generateTextFromGroq(prompt, context)
+                    val evaluationResponse = AiEngine.chat(context, userId, prompt)
 
                     val cleanJson = evaluationResponse.substringAfter("{").substringBeforeLast("}")
                     val jsonObj = JSONObject("{$cleanJson}")
@@ -1146,7 +1009,7 @@ fun AIQuizScreen(onQuizFinished: (Int) -> Unit) {
                     voiceFeedback = feedbackText
                 } catch (e: Exception) {
                     finalCalculatedScore = mcqScore
-                    voiceFeedback = "Voice processing fallback activated."
+                    voiceFeedback = "Your spoken answer could not be scored, so this level uses the written test only."
                 }
                 withContext(Dispatchers.Main) {
                     isProcessingQuiz = false
@@ -1160,25 +1023,36 @@ fun AIQuizScreen(onQuizFinished: (Int) -> Unit) {
         }
     }
 
-    val audioPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
-        if (isGranted) {
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
-                putExtra(RecognizerIntent.EXTRA_PROMPT, "Please speak now...")
-            }
-            speechLauncher.launch(intent)
-        } else {
-            finalCalculatedScore = mcqScore
-            voiceFeedback = "Voice test skipped (Permission denied)."
-            showResultDialog = true
+    fun finishWithoutVoice(reason: String) {
+        finalCalculatedScore = mcqScore
+        voiceFeedback = reason
+        showResultDialog = true
+    }
+
+    fun startListening() {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Please speak now...")
         }
+        try {
+            speechLauncher.launch(intent)
+        } catch (e: ActivityNotFoundException) {
+            finishWithoutVoice("This phone has no speech recognition, so this level uses the written test only.")
+        }
+    }
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
+        if (isGranted) startListening() else finishWithoutVoice("Voice test skipped (Permission denied).")
     }
 
     LaunchedEffect(Unit) {
         coroutineScope.launch {
-            val dynamicQ = generateDynamicQuiz(apiKey, context)
-            if (dynamicQ != null && dynamicQ.length() == 15) {
+            val dynamicQ = if (AiEngine.mode(context, userId) != AiMode.OFF) {
+                // The built-in questions take over if the AI is slow.
+                withTimeoutOrNull(25_000) { generateDynamicQuiz(context, userId) }
+            } else null
+            if (isValidQuiz(dynamicQ)) {
                 questions = dynamicQ
             } else {
                 val staticQuizJson = """
@@ -1208,12 +1082,12 @@ fun AIQuizScreen(onQuizFinished: (Int) -> Unit) {
     Box(modifier = Modifier.fillMaxSize().background(Color(0xFF0A0A0A)), contentAlignment = Alignment.Center) {
         AmbientGreenGlow()
 
-        Column(modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp).systemBarsPadding(), verticalArrangement = Arrangement.Center) {
+        Column(modifier = Modifier.fillMaxWidth().systemBarsPadding().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 24.dp)) {
             if (questions == null) {
                 Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
                     CircularProgressIndicator(color = FluenSceneGreenSolid)
                     Spacer(modifier = Modifier.height(16.dp))
-                    Text("Generating strict dynamic fluency test via AI...", color = Color.White, fontFamily = Jakarta)
+                    Text("Preparing your placement test...", color = Color.White, fontFamily = Jakarta)
                 }
             } else if (!isVoiceStage && questions != null && currentQuestionIndex < questions!!.length()) {
                 val qObj = questions!!.getJSONObject(currentQuestionIndex)
@@ -1221,13 +1095,15 @@ fun AIQuizScreen(onQuizFinished: (Int) -> Unit) {
                 val correctIdx = qObj.getInt("ans")
 
                 val phaseTitle = when (currentQuestionIndex) {
-                    in 0..4 -> "Part 1: Synonyms & Antonyms"
+                    in 0..4 -> "Part 1: Everyday English"
                     in 5..9 -> "Part 2: Idioms & Expressions"
                     else -> "Part 3: Fluency & Comprehension"
                 }
 
                 Text(phaseTitle, style = TextStyle(brush = FluenSceneGradient), fontWeight = FontWeight.Bold, fontFamily = Comfortaa)
                 Text("Question ${currentQuestionIndex + 1} / 15", color = Color.Gray, fontFamily = Jakarta)
+                Spacer(modifier = Modifier.height(12.dp))
+                GlassProgressBar(currentQuestionIndex / 15f)
                 Spacer(modifier = Modifier.height(16.dp))
                 Text(qObj.getString("q"), color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold, fontFamily = Jakarta)
                 Spacer(modifier = Modifier.height(32.dp))
@@ -1235,8 +1111,7 @@ fun AIQuizScreen(onQuizFinished: (Int) -> Unit) {
                 for (i in 0 until options.length()) {
                     Box(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)
-                            .background(Color(0xFF121212), RoundedCornerShape(12.dp))
-                            .border(1.dp, Color(0xFF1E2924), RoundedCornerShape(12.dp))
+                            .liquidGlass(RoundedCornerShape(16.dp))
                             .clickable(!isProcessingQuiz) {
                                 if (i == correctIdx) correctAnswers++
                                 if (currentQuestionIndex < questions!!.length() - 1) {
@@ -1264,18 +1139,13 @@ fun AIQuizScreen(onQuizFinished: (Int) -> Unit) {
                     if (isProcessingQuiz) {
                         CircularProgressIndicator(color = FluenSceneGreenSolid)
                         Spacer(modifier = Modifier.height(16.dp))
-                        Text(if (isServerWaking) "Waking up server... (Up to 60s)" else "AI is analyzing your conversational fluency...", color = Color.Gray, fontFamily = Jakarta)
+                        Text("Scoring your answer...", color = Color.Gray, fontFamily = Jakarta)
                     } else {
                         Button(
                             onClick = {
                                 val permission = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
                                 if (permission == PackageManager.PERMISSION_GRANTED) {
-                                    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
-                                        putExtra(RecognizerIntent.EXTRA_PROMPT, "Please speak now...")
-                                    }
-                                    speechLauncher.launch(intent)
+                                    startListening()
                                 } else {
                                     showAudioDisclosure = true // Trigger Dialog First
                                 }
@@ -1285,6 +1155,11 @@ fun AIQuizScreen(onQuizFinished: (Int) -> Unit) {
                             contentPadding = PaddingValues()
                         ) {
                             Icon(Icons.Filled.Mic, contentDescription = "Speak", modifier = Modifier.size(48.dp), tint = Color.Black)
+                        }
+
+                        Spacer(modifier = Modifier.height(20.dp))
+                        TextButton(onClick = { finishWithoutVoice("Voice test skipped.") }) {
+                            Text("Skip speaking", color = Color.Gray, fontFamily = Jakarta)
                         }
 
                         // The Prominent Disclosure Dialog for Audio
@@ -1354,7 +1229,7 @@ fun AIQuizScreen(onQuizFinished: (Int) -> Unit) {
 }
 
 @Composable
-fun SettingsScreen(onNavigateBack: () -> Unit) {
+fun SettingsScreen(onNavigateBack: () -> Unit, onSignInRequested: () -> Unit = {}, onRetakeTest: () -> Unit = {}) {
     val context = LocalContext.current
     val userId = remember { getUserIdFingerprint() }
 
@@ -1362,7 +1237,9 @@ fun SettingsScreen(onNavigateBack: () -> Unit) {
     var regionText by remember(userId) { mutableStateOf(UserPreferences.getUserRegion(context, userId)) }
     val initialRegion = remember(userId) { UserPreferences.getUserRegion(context, userId) }
 
-    var cloudFluency by remember(userId) { mutableIntStateOf(5) }
+    val isGuest = userId == GUEST_ID
+    var cloudFluency by remember(userId) { mutableIntStateOf(LearnerStore.local(context, userId).level) }
+    var isFreeAiOn by remember(userId) { mutableStateOf(UserPreferences.isFreeAiOn(context, userId)) }
     var apiKeyInput by remember(userId) { mutableStateOf(UserPreferences.getApiKey(context, userId)) }
 
     var showDeleteDialog by remember(userId) { mutableStateOf(false) }
@@ -1378,12 +1255,8 @@ fun SettingsScreen(onNavigateBack: () -> Unit) {
     val googleSignInClient = GoogleSignIn.getClient(context, gso)
 
     LaunchedEffect(userId) {
-        if (userId.isNotEmpty()) {
-            try {
-                val doc = db.collection("users").document(userId).get().await()
-                cloudFluency = doc.getLong("fluencyLevel")?.toInt() ?: 5
-            } catch (e: Exception) {}
-        }
+        LearnerStore.syncFromCloud(context, userId)
+        cloudFluency = LearnerStore.local(context, userId).level
     }
 
     val handleBackPress = {
@@ -1425,11 +1298,23 @@ fun SettingsScreen(onNavigateBack: () -> Unit) {
                 Spacer(modifier = Modifier.height(16.dp))
                 Text("Account Status", style = TextStyle(brush = FluenSceneGradient), fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 16.dp), fontFamily = Comfortaa)
 
-                val emailText = auth.currentUser?.email ?: "Unknown"
-                Text("Email: $emailText", color = Color.White, fontSize = 16.sp, fontFamily = Jakarta)
+                if (isGuest) {
+                    Text("You're using FluenScene without an account. Your progress is only on this phone.", color = Color.White, fontSize = 15.sp, lineHeight = 22.sp, fontFamily = Jakarta)
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Button(onClick = onSignInRequested, colors = ButtonDefaults.buttonColors(containerColor = FluenSceneGreenSolid), shape = RoundedCornerShape(12.dp)) {
+                        Text("Sign in to back up progress", color = Color.Black, fontWeight = FontWeight.Bold, fontFamily = Jakarta)
+                    }
+                } else {
+                    Text(auth.currentUser?.email ?: "Signed in", color = Color.White, fontSize = 16.sp, fontFamily = Jakarta)
+                }
 
                 Spacer(modifier = Modifier.height(40.dp))
 
+                FreeAiCard(isFreeAiOn) {
+                    isFreeAiOn = it
+                    UserPreferences.setFreeAiOn(context, userId, it)
+                }
+                Spacer(modifier = Modifier.height(12.dp))
                 ApiKeySetupCard(
                     apiKey = apiKeyInput,
                     onKeyChange = {
@@ -1452,7 +1337,7 @@ fun SettingsScreen(onNavigateBack: () -> Unit) {
                         onValueChange = {},
                         readOnly = true,
                         enabled = false,
-                        label = { Text("Search your State / Country", color = Color.Gray) },
+                        label = { Text("Your state or country", color = Color.Gray) },
                         trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
                         colors = OutlinedTextFieldDefaults.colors(
                             disabledTextColor = Color.White,
@@ -1460,7 +1345,7 @@ fun SettingsScreen(onNavigateBack: () -> Unit) {
                             disabledLabelColor = Color.Gray,
                             disabledTrailingIconColor = Color.White
                         ),
-                        modifier = Modifier.menuAnchor().fillMaxWidth().clickable { expanded = true }
+                        modifier = Modifier.menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable).fillMaxWidth().clickable { expanded = true }
                     )
                     ExposedDropdownMenu(
                         expanded = expanded,
@@ -1480,7 +1365,10 @@ fun SettingsScreen(onNavigateBack: () -> Unit) {
 
                 Text("AI Assigned Fluency Level", style = TextStyle(brush = FluenSceneGradient), fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 16.dp), fontFamily = Comfortaa)
                 Text("Level: $cloudFluency / 10", color = Color.White, fontSize = 18.sp, fontFamily = Jakarta)
-                Text("(This increases dynamically as you request more translations)", color = Color.Gray, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp), fontFamily = Jakarta)
+                Text("Rises as you watch more and look up more lines.", color = Color.Gray, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp), fontFamily = Jakarta)
+                TextButton(onClick = onRetakeTest, contentPadding = PaddingValues(0.dp)) {
+                    Text("Retake the placement test", color = FluenSceneGreenSolid, fontWeight = FontWeight.Bold, fontFamily = Jakarta)
+                }
 
                 Spacer(modifier = Modifier.height(40.dp))
 
@@ -1498,7 +1386,7 @@ fun SettingsScreen(onNavigateBack: () -> Unit) {
 
                 Spacer(modifier = Modifier.height(32.dp))
 
-                Button(
+                if (!isGuest) Button(
                     onClick = {
                         auth.signOut()
                         googleSignInClient.signOut().addOnCompleteListener {
@@ -1512,7 +1400,7 @@ fun SettingsScreen(onNavigateBack: () -> Unit) {
                         }
                     },
                     modifier = Modifier.fillMaxWidth().height(50.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color.DarkGray)
+                    colors = ButtonDefaults.buttonColors(containerColor = Color.DarkGray, contentColor = Color.White)
                 ) {
                     Text("Sign Out / Switch Google Account", fontFamily = Jakarta)
                 }
@@ -1524,10 +1412,24 @@ fun SettingsScreen(onNavigateBack: () -> Unit) {
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.textButtonColors(contentColor = Color.Red)
                 ) {
-                    Text("Delete Account & Personal Data", fontWeight = FontWeight.Bold, fontFamily = Jakarta)
+                    Text(if (isGuest) "Delete My Data From This Phone" else "Delete Account & Personal Data", fontWeight = FontWeight.Bold, fontFamily = Jakarta)
                 }
 
                 Spacer(modifier = Modifier.height(32.dp))
+
+                TextButton(
+                    onClick = {
+                        try {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=${context.packageName}")))
+                        } catch (e: ActivityNotFoundException) {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=${context.packageName}")))
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Rate or review FluenScene", color = Color.White, fontFamily = Jakarta)
+                }
+                Spacer(modifier = Modifier.height(8.dp))
 
                 val privacyUrl = "https://sanjaygireesh.github.io/fluenscene-privacy/"
                 Text(
@@ -1581,10 +1483,10 @@ fun SettingsScreen(onNavigateBack: () -> Unit) {
     if (showDeleteDialog) {
         AlertDialog(
             onDismissRequest = { if (!isDeleting) showDeleteDialog = false },
-            title = { Text("Delete Account permanently?", color = Color.Red, fontWeight = FontWeight.Bold, fontFamily = Comfortaa) },
+            title = { Text(if (isGuest) "Delete your data?" else "Delete Account permanently?", color = Color.Red, fontWeight = FontWeight.Bold, fontFamily = Comfortaa) },
             text = {
                 Column {
-                    Text("This action cannot be undone. All custom history, localization tracking, and fluency rankings will be permanently purged to respect your privacy.", color = Color.White, fontFamily = Jakarta)
+                    Text(if (isGuest) "This cannot be undone. Your progress, phrasebook and saved key will be removed from this phone." else "This cannot be undone. Your account, progress, phrasebook and saved key will be permanently deleted.", color = Color.White, fontFamily = Jakarta)
                     if (deleteError != null) {
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(text = deleteError!!, color = Color.Red, fontWeight = FontWeight.Bold)
@@ -1599,6 +1501,14 @@ fun SettingsScreen(onNavigateBack: () -> Unit) {
                     onClick = {
                         isDeleting = true
                         val currentUser = auth.currentUser
+
+                        if (isGuest) {
+                            UserPreferences.clearLocalData(context, userId)
+                            GuestSession.end(context)
+                            showDeleteDialog = false
+                            onSignInRequested()
+                            return@Button
+                        }
 
                         if (userId.isNotEmpty() && currentUser != null) {
                             coroutineScope.launch(Dispatchers.IO) { // Best practice: Run DB tasks in background
@@ -1645,7 +1555,7 @@ fun SettingsScreen(onNavigateBack: () -> Unit) {
                         }
                     }
                 ) {
-                    Text(if (isDeleting) "Purging..." else "Confirm Delete", fontFamily = Jakarta)
+                    Text(if (isDeleting) "Deleting..." else "Confirm Delete", fontFamily = Jakarta)
                 }
             },
             dismissButton = {
@@ -1871,6 +1781,15 @@ fun LocalVideoLibrary(
     }
 }
 
+fun playbackErrorMessage(code: Int): String = when (code) {
+    PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND, PlaybackException.ERROR_CODE_IO_NO_PERMISSION ->
+        "This video can't be opened any more. It may have been moved or deleted."
+    PlaybackException.ERROR_CODE_DECODER_INIT_FAILED, PlaybackException.ERROR_CODE_DECODING_FAILED,
+    PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED, PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ->
+        "This phone can't play this video's format. An MP4 (H.264) copy will work."
+    else -> "This video stopped playing (${PlaybackException.getErrorCodeName(code)})."
+}
+
 @Composable
 fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () -> Unit, userId: String) {
     val context = LocalContext.current
@@ -1896,10 +1815,16 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
     var currentSubtitleText by remember { mutableStateOf("") }
     var aiExplanationText by remember { mutableStateOf<String?>(null) }
     var isThinking by remember { mutableStateOf(false) }
-    var isServerWaking by remember { mutableStateOf(false) }
+    var insightIsError by remember { mutableStateOf(false) }
+    var explainedLine by remember { mutableStateOf("") }
+    var isPhraseSaved by remember { mutableStateOf(false) }
+    var lastCueStartMs by remember { mutableLongStateOf(0L) }
+    var playerError by remember { mutableStateOf<String?>(null) }
+    var volumeAccumulator by remember { mutableFloatStateOf(0f) }
+    var subtitleSize by remember { mutableIntStateOf(UserPreferences.getSubtitleSize(context)) }
+    val speak = rememberSpeaker()
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
     var gestureIndicatorText by remember { mutableStateOf<String?>(null) }
-    var showRateUsDialog by remember { mutableStateOf(UserPreferences.shouldShowRateUs(context, userId)) }
     var seekPreviewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     val mediaRetriever = remember { MediaMetadataRetriever() }
     var lastFrameExtractionTime by remember { mutableLongStateOf(0L) }
@@ -1944,10 +1869,12 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
     var currentResizeModeIndex by remember { mutableIntStateOf(0) }
 
     var customSubtitleUri by remember { mutableStateOf<Uri?>(null) }
+    // True while the generated subtitles stop before the end of the video.
+    var areSubtitlesPartial by remember { mutableStateOf(false) }
     val subtitlePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
-        if (uri != null) { customSubtitleUri = uri }
+        if (uri != null) { customSubtitleUri = uri; areSubtitlesPartial = false }
     }
 
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager }
@@ -1958,21 +1885,19 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
 
     var sessionLearningSeconds by remember { mutableLongStateOf(0L) }
 
-    LaunchedEffect(isThinking) {
-        if (isThinking) {
-            delay(4000)
-            isServerWaking = true
-        } else {
-            isServerWaking = false
-        }
-    }
-
     val exoPlayer = remember {
         val renderersFactory = DefaultRenderersFactory(context)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
-            .setEnableDecoderFallback(false)
+            .setEnableDecoderFallback(true)
 
         ExoPlayer.Builder(context, renderersFactory).build().apply {
+            // Pause for calls and other apps, and when headphones are unplugged.
+            setAudioAttributes(
+                AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),
+                true
+            )
+            setHandleAudioBecomingNoisy(true)
+
             val mediaItems = playlist.map { MediaItem.fromUri(it) }
             setMediaItems(mediaItems, startIndex, C.TIME_UNSET)
 
@@ -1984,10 +1909,17 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
 
             addListener(object : Player.Listener {
                 override fun onCues(cueGroup: CueGroup) {
-                    currentSubtitleText = cueGroup.cues.joinToString("\n") { it.text?.toString() ?: "" }
+                    val line = cueGroup.cues.joinToString("\n") { it.text?.toString() ?: "" }
+                    if (line.isNotBlank() && line != currentSubtitleText) lastCueStartMs = this@apply.currentPosition.coerceAtLeast(0L)
+                    currentSubtitleText = line
+                }
+                override fun onPlayerError(error: PlaybackException) {
+                    playerError = playbackErrorMessage(error.errorCode)
                 }
                 override fun onIsPlayingChanged(isPlayingChange: Boolean) {
                     isPlaying = isPlayingChange
+                    // Leaving the app only shrinks the video to a window while it is playing.
+                    isVideoPlayingGlobally = isPlayingChange
                 }
                 override fun onTracksChanged(tracks: Tracks) {
                     if (!autoSubtitlesChecked) {
@@ -2000,6 +1932,9 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
                                 val cached = AutoSubtitleGenerator.getCachedSubtitleFile(context, targetUri)
                                 if (cached.exists() && cached.length() > 0) {
                                     customSubtitleUri = Uri.fromFile(cached)
+                                } else AutoSubtitleGenerator.getPartialSubtitleFile(context, targetUri)?.let {
+                                    customSubtitleUri = Uri.fromFile(it)
+                                    areSubtitlesPartial = true
                                 }
                             }
                         }
@@ -2063,7 +1998,34 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
             }
             delay(1000)
             sessionLearningSeconds++
+            // Saved as we go, so progress survives if Android closes the app.
+            if (sessionLearningSeconds >= 30) {
+                LearnerStore.addWatchTime(context, userId, sessionLearningSeconds)
+                sessionLearningSeconds = 0
+                exoPlayer.currentMediaItem?.localConfiguration?.uri?.let {
+                    UserPreferences.saveVideoPosition(context, it.toString(), exoPlayer.currentPosition)
+                }
+            }
         }
+    }
+
+    // Subtitles are tappable once the controls are out of the way.
+    LaunchedEffect(areControlsVisible, isPlaying, isScrubbingBar, showLangMenu, showSettingsMenu, showAudioTracksMenu, showSpeedMenu, showSubtitleGenDisclosure) {
+        val menuOpen = showLangMenu || showSettingsMenu || showAudioTracksMenu || showSpeedMenu || showSubtitleGenDisclosure
+        if (areControlsVisible && isPlaying && !isScrubbingBar && !menuOpen) {
+            delay(4000)
+            areControlsVisible = false
+        }
+    }
+
+    // Covers the screen being locked and the small window being closed.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) exoPlayer.pause()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(customSubtitleUri) {
@@ -2071,9 +2033,9 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
             val currentMediaItem = exoPlayer.currentMediaItem
             if (currentMediaItem != null) {
                 val subtitleConfig = MediaItem.SubtitleConfiguration.Builder(customSubtitleUri!!)
-                    .setMimeType(MimeTypes.APPLICATION_SUBRIP)
+                    .setMimeType(withContext(Dispatchers.IO) { detectSubtitleMime(context, customSubtitleUri!!) })
                     .setLanguage("en")
-                    .setLabel("English (AI Generated)")
+                    .setLabel(if (customSubtitleUri?.scheme == "file") "English (AI Generated)" else "Loaded file")
                     .setSelectionFlags(C.SELECTION_FLAG_DEFAULT or C.SELECTION_FLAG_FORCED)
                     .build()
 
@@ -2102,7 +2064,6 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
     }
 
     DisposableEffect(Unit) {
-        isVideoPlayingGlobally = true
         val window = activity?.window
         if (window != null) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -2136,6 +2097,9 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
                 activity?.removeOnPictureInPictureModeChangedListener(pipListener)
             }
             if (window != null) {
+                window.attributes = window.attributes.apply {
+                    screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                }
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 WindowCompat.setDecorFitsSystemWindows(window, false)
                 WindowInsetsControllerCompat(window, window.decorView).show(WindowInsetsCompat.Type.systemBars())
@@ -2144,16 +2108,14 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
 
             val currentUri = exoPlayer.currentMediaItem?.localConfiguration?.uri
             if (currentUri != null) {
-                UserPreferences.saveVideoPosition(context, currentUri.toString(), exoPlayer.currentPosition)
+                val length = exoPlayer.duration.coerceAtLeast(0L)
+                // A finished film starts from the beginning next time.
+                val resumeAt = exoPlayer.currentPosition.takeIf { length == 0L || it < length * 95 / 100 } ?: 0L
+                UserPreferences.saveVideoPosition(context, currentUri.toString(), resumeAt)
+                RecentStore.record(context, userId, currentUri, resumeAt, length)
             }
 
-            // Save learning session watch time
-            if (sessionLearningSeconds > 0) {
-                try {
-                    db.collection("users").document(userId)
-                        .update("learningSeconds", FieldValue.increment(sessionLearningSeconds))
-                } catch (e: Exception) { e.printStackTrace() }
-            }
+            LearnerStore.addWatchTime(context, userId, sessionLearningSeconds)
 
             exoPlayer.release()
         }
@@ -2233,6 +2195,7 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
                     detectDragGestures(
                         onDragStart = { offset ->
                             isHorizontalSeeking = false
+                            volumeAccumulator = 0f
                             seekAccumulator = 0f
                             seekStartPosition = exoPlayer.currentPosition
                         },
@@ -2287,7 +2250,10 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
                                 } else {
                                     val maxVol = audioManager.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC)
                                     val currentVol = audioManager.getStreamVolume(android.media.AudioManager.STREAM_MUSIC)
-                                    val delta = -(dragAmount.y * sensitivity * maxVol).toInt()
+                                    // Volume moves in whole steps, so small movements are added up first.
+                                    volumeAccumulator -= dragAmount.y * sensitivity * maxVol
+                                    val delta = volumeAccumulator.toInt()
+                                    volumeAccumulator -= delta
                                     val targetVol = (currentVol + delta).coerceIn(0, maxVol)
                                     audioManager.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, targetVol, 0)
                                     gestureIndicatorText = "Volume: $targetVol / $maxVol"
@@ -2366,7 +2332,7 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
                             )
                         }
 
-                        Divider(modifier = Modifier.width(200.dp).height(1.dp), color = Color.DarkGray)
+                        HorizontalDivider(modifier = Modifier.width(200.dp).height(1.dp), color = Color.DarkGray)
 
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(20.dp),
@@ -2387,12 +2353,13 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
                             )
                             Box(modifier = Modifier.height(16.dp).width(1.dp).background(Color.DarkGray))
                             Text(
-                                text = "Load",
+                                text = "Load CC",
                                 color = Color.White,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 16.sp,
                                 modifier = Modifier.clickable {
-                                    subtitlePickerLauncher.launch("*/*")
+                                    exoPlayer.pause()
+                                subtitlePickerLauncher.launch("*/*")
                                     performHardVibration()
                                 }
                             )
@@ -2471,11 +2438,12 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
                         )
                         Box(modifier = Modifier.height(16.dp).width(1.dp).background(Color.DarkGray))
                         Text(
-                            text = "Load",
+                            text = "Load CC",
                             color = Color.White,
                             fontWeight = FontWeight.Bold,
                             fontSize = 16.sp,
                             modifier = Modifier.clickable {
+                                exoPlayer.pause()
                                 subtitlePickerLauncher.launch("*/*")
                                 performHardVibration()
                             }
@@ -2500,8 +2468,8 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
             }
         }
         AnimatedVisibility(
-            visible = areControlsVisible && !isInPipMode && customSubtitleUri == null &&
-                    (!hasEmbeddedSubtitles || isGeneratingSubtitles),
+            visible = areControlsVisible && !isInPipMode && (customSubtitleUri == null || areSubtitlesPartial) &&
+                    (!hasEmbeddedSubtitles || isGeneratingSubtitles || areSubtitlesPartial),
             enter = fadeIn(),
             exit = fadeOut(),
             // Pushed down further in portrait mode to clear the rotate/volume controls completely
@@ -2525,19 +2493,24 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
                     } else {
                         Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = FluenSceneGreenSolid, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Generate AI Subtitles", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = Jakarta)
+                        Text(if (areSubtitlesPartial) "Continue AI Subtitles" else "Generate AI Subtitles", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = Jakarta)
                     }
                 }
             }
         }
 
         if (showSubtitleGenDisclosure) {
+            val aiMode = AiEngine.mode(context, userId)
             AlertDialog(
                 onDismissRequest = { showSubtitleGenDisclosure = false },
                 title = { Text("Generate Subtitles with AI", style = TextStyle(brush = FluenSceneGradient), fontWeight = FontWeight.Bold, fontFamily = Comfortaa) },
                 text = {
+                    val service = if (aiMode == AiMode.GROQ) "Groq, using your own key," else "Google Gemini"
+                    val allowance = if (aiMode == AiMode.GROQ) "" else
+                        "\n\nFree minutes left today: ${AiAllowance.subtitleSecondsLeft(context) / 60}. A longer video can be continued tomorrow." +
+                            "\n\nGoogle may use the audio to improve its products, and people may review it."
                     Text(
-                        "This video has no subtitles. FluenScene can send its audio to Groq in short chunks to generate them automatically, using your own connected API key. A full movie can take a couple of minutes.",
+                        "FluenScene sends this video's audio to $service in short parts and turns the speech into subtitles. A full movie takes several minutes. Keep the video open; finished parts are saved.$allowance",
                         color = Color.White, fontFamily = Jakarta
                     )
                 },
@@ -2546,37 +2519,34 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
                     Button(
                         onClick = {
                             showSubtitleGenDisclosure = false
-                            val apiKey = UserPreferences.getApiKey(context, userId)
-                            if (apiKey.isBlank() || !apiKey.startsWith("gsk_")) {
-                                Toast.makeText(context, "Add your Groq API Key in Settings first.", Toast.LENGTH_LONG).show()
-                                return@Button
-                            }
+                            // The button itself says "I'm 18 or older" when free AI is still off.
+                            if (aiMode == AiMode.OFF) UserPreferences.setFreeAiOn(context, userId, true)
                             isGeneratingSubtitles = true
                             coroutineScope.launch {
                                 val targetUri = exoPlayer.currentMediaItem?.localConfiguration?.uri ?: playlist[startIndex]
-                                val ghostFile = AutoSubtitleGenerator.getCachedSubtitleFile(context, targetUri)
-                                if (ghostFile.exists()) {
-                                    ghostFile.delete()
+                                var message: String? = null
+                                try {
+                                    val result = AutoSubtitleGenerator.generate(context, targetUri, userId, videoDuration) { chunkIndex, totalChunks ->
+                                        subtitleGenProgressText = "Transcribing $chunkIndex / $totalChunks"
+                                    }
+                                    message = result.note
+                                    if (result.file == null) {
+                                        message = "No speech could be read from this video's audio."
+                                    } else if (exoPlayer.currentMediaItem?.localConfiguration?.uri == targetUri) {
+                                        customSubtitleUri = Uri.fromFile(result.file)
+                                        areSubtitlesPartial = !result.isComplete
+                                    }
+                                } catch (e: AiException) {
+                                    message = e.message
+                                } finally {
+                                    isGeneratingSubtitles = false
                                 }
-                                val result = AutoSubtitleGenerator.generate(
-                                    context = context,
-                                    videoUri = targetUri,
-                                    apiKey = apiKey,
-                                    videoDurationMs = videoDuration
-                                ) { chunkIndex, totalChunks ->
-                                    subtitleGenProgressText = "Transcribing $chunkIndex / $totalChunks"
-                                }
-                                isGeneratingSubtitles = false
-                                if (result != null) {
-                                    customSubtitleUri = Uri.fromFile(result)
-                                } else {
-                                    Toast.makeText(context, "Couldn't generate subtitles — check your connection and API key.", Toast.LENGTH_LONG).show()
-                                }
+                                message?.let { Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
                             }
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent),
                         modifier = Modifier.background(FluenSceneGradient, RoundedCornerShape(8.dp))
-                    ) { Text("Generate", color = Color.Black, fontFamily = Jakarta, fontWeight = FontWeight.Bold) }
+                    ) { Text(if (aiMode == AiMode.OFF) "I'm 18 or older, generate" else if (areSubtitlesPartial) "Continue" else "Generate", color = Color.Black, fontFamily = Jakarta, fontWeight = FontWeight.Bold) }
                 },
                 dismissButton = {
                     TextButton(onClick = { showSubtitleGenDisclosure = false }) {
@@ -2756,7 +2726,7 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
                                 } else {
                                     textTracks.forEach { track ->
                                         DropdownMenuItem(
-                                            text = { Text(track.first, color = Color.Black) },
+                                            text = { Text(track.first, color = Color.White) },
                                             onClick = {
                                                 val override = androidx.media3.common.TrackSelectionOverride(
                                                     exoPlayer.currentTracks.groups[track.second].mediaTrackGroup,
@@ -2796,7 +2766,7 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
                                 onDismissRequest = { showSettingsMenu = false }
                             ) {
                                 DropdownMenuItem(
-                                    text = { Text("Audio Tracks", color = Color.Black) },
+                                    text = { Text("Audio Tracks", color = Color.White) },
                                     onClick = {
                                         val tracks = mutableListOf<Triple<String, Int, Int>>()
                                         val groups = exoPlayer.currentTracks.groups
@@ -2819,10 +2789,17 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
                                     }
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("Playback Speed", color = Color.Black) },
+                                    text = { Text("Playback Speed", color = Color.White) },
                                     onClick = {
                                         showSettingsMenu = false
                                         showSpeedMenu = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Subtitle Size: " + when (subtitleSize) { 14 -> "Small"; 16 -> "Medium"; else -> "Large" }, color = Color.White) },
+                                    onClick = {
+                                        subtitleSize = when (subtitleSize) { 14 -> 16; 16 -> 20; else -> 14 }
+                                        UserPreferences.saveSubtitleSize(context, subtitleSize)
                                     }
                                 )
                             }
@@ -2836,7 +2813,7 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
                                 } else {
                                     audioTracks.forEach { track ->
                                         DropdownMenuItem(
-                                            text = { Text(track.first, color = Color.Black) },
+                                            text = { Text(track.first, color = Color.White) },
                                             onClick = {
                                                 val override = androidx.media3.common.TrackSelectionOverride(
                                                     exoPlayer.currentTracks.groups[track.second].mediaTrackGroup,
@@ -2863,7 +2840,7 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
                                         text = {
                                             Text(
                                                 text = "${speed}x",
-                                                color = if (playbackSpeed == speed) FluenSceneGreenSolid else Color.Black,
+                                                color = if (playbackSpeed == speed) FluenSceneGreenSolid else Color.White,
                                                 fontWeight = if (playbackSpeed == speed) FontWeight.Bold else FontWeight.Normal
                                             )
                                         },
@@ -3009,7 +2986,8 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
                 Text(
                     text = currentSubtitleText,
                     color = Color.White,
-                    fontSize = 14.sp,
+                    fontSize = subtitleSize.sp,
+                    lineHeight = (subtitleSize * 1.35f).sp,
                     fontWeight = FontWeight.Bold,
                     textAlign = TextAlign.Center,
                     modifier = Modifier
@@ -3022,56 +3000,22 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
                                 hasSeenSubTutorial = true
                             }
                             exoPlayer.pause()
-                            isThinking = true
+                            val line = currentSubtitleText
+                            explainedLine = line
+                            isPhraseSaved = PhraseStore.contains(context, userId, line)
 
                             coroutineScope.launch {
+                                isThinking = true
                                 try {
-                                    val customKey = UserPreferences.getApiKey(context, userId)
-                                    if (customKey.isBlank() || !customKey.startsWith("gsk_")) {
-                                        aiExplanationText = "API Key missing or invalid! Please add your Groq API Key in Settings to translate."
-                                        isThinking = false
-                                        return@launch
-                                    }
-
-                                    val userRef = db.collection("users").document(userId)
-                                    val snapshot = userRef.get().await()
-
-                                    val currentFluency = snapshot.getLong("fluencyLevel") ?: 5
-                                    val totalTranslations = snapshot.getLong("totalTranslationsRequested") ?: 0
-                                    val learningSeconds = snapshot.getLong("learningSeconds") ?: 0L // <-- Added learning time tracker
-
-                                    aiExplanationText = getAiExplanation(currentSubtitleText, customKey, userRegion, currentFluency.toInt())
-
-                                    var newFluency = currentFluency
-                                    val newTotal = totalTranslations + 1
-
-// CALCULATE HARD GROWTH RATE
-// Level 5 requires: 250 translations AND 75 hours watched
-// Level 9 requires: 450 translations AND 135 hours watched
-                                    val requiredTranslationsForNextLevel = currentFluency * 50
-                                    val requiredTimeForNextLevel = currentFluency * 54000L
-
-// Only level up if THEY MEET BOTH CONDITIONS and aren't max level
-                                    if (newFluency < 10 &&
-                                        newTotal >= requiredTranslationsForNextLevel &&
-                                        learningSeconds >= requiredTimeForNextLevel) {
-
-                                        newFluency += 1
-                                    }
-
-// Check for Rate Us dialog trigger (Exactly at 5 translations)
-                                    if (newTotal == 5L) {
-                                        UserPreferences.setShouldShowRateUs(context, userId, true)
-                                    }
-
-                                    userRef.update(
-                                        "totalTranslationsRequested", newTotal,
-                                        "fluencyLevel", newFluency
-                                    )
-                                    isThinking = false
-
-                                } catch (e: Exception) {
-                                    aiExplanationText = "Network Error communicating with Firebase. Check your connection."
+                                    val level = LearnerStore.local(context, userId).level
+                                    aiExplanationText = getAiExplanation(context, userId, line, userRegion, level)
+                                    insightIsError = false
+                                    val stats = LearnerStore.recordTranslation(context, userId)
+                                    if (stats.translations == 5L) UserPreferences.setShouldShowRateUs(context, userId, true)
+                                } catch (e: AiException) {
+                                    insightIsError = true
+                                    aiExplanationText = e.message
+                                } finally {
                                     isThinking = false
                                 }
                             }
@@ -3082,7 +3026,7 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
 
         if (isThinking && !isInPipMode) {
             Text(
-                text = if (isServerWaking) "Waking up secure server... (Up to 60s)" else "FluenScene AI is analyzing...",
+                text = "FluenScene AI is analyzing...",
                 style = TextStyle(brush = FluenSceneGradient),
                 fontWeight = FontWeight.Bold,
                 fontFamily = Comfortaa,
@@ -3110,20 +3054,41 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
                     Text("FLUENSCENE INSIGHT", style = TextStyle(brush = FluenSceneGradient), fontWeight = FontWeight.Black, fontSize = 14.sp, letterSpacing = 2.sp, fontFamily = Comfortaa)
                     Spacer(modifier = Modifier.height(12.dp))
 
+                    if (!insightIsError) {
+                        Text("\u201C${explainedLine.replace('\n', ' ')}\u201D", color = FluenSceneGreenSolid, fontSize = 15.sp, lineHeight = 21.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center, fontFamily = Jakarta)
+                        Spacer(modifier = Modifier.height(12.dp))
+                    }
+
                     val cleanAiText = aiExplanationText!!.replace("*", "").replace("`", "").trim()
 
                     Text(text = cleanAiText, color = Color.White, fontSize = 13.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(bottom = 16.dp), fontFamily = Jakarta)
 
-                    Text("AI-generated explanations can occasionally be inaccurate or inappropriate.", color = Color.DarkGray, fontSize = 10.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(bottom = 16.dp), fontFamily = Jakarta)
+                    if (!insightIsError) Row(modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        InsightAction(Icons.AutoMirrored.Filled.VolumeUp, "Listen") { speak(explainedLine, false) }
+                        InsightAction(if (isPhraseSaved) Icons.Filled.BookmarkAdded else Icons.Filled.BookmarkAdd, if (isPhraseSaved) "Saved" else "Save") {
+                            if (!isPhraseSaved) {
+                                val source = exoPlayer.currentMediaItem?.localConfiguration?.uri?.let { displayName(context, it) }.orEmpty()
+                                PhraseStore.add(context, userId, explainedLine, cleanAiText, source)
+                                isPhraseSaved = true
+                            }
+                        }
+                        InsightAction(Icons.Filled.Replay, "Replay line") {
+                            aiExplanationText = null
+                            exoPlayer.seekTo((lastCueStartMs - 300).coerceAtLeast(0L))
+                            exoPlayer.play()
+                        }
+                    }
+
+                    if (!insightIsError) Text("AI-generated explanations can occasionally be inaccurate or inappropriate.", color = Color.Gray, fontSize = 10.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(bottom = 16.dp), fontFamily = Jakarta)
 
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = {
+                        if (!insightIsError && userId != GUEST_ID) TextButton(onClick = {
                             coroutineScope.launch {
                                 try {
                                     val reportData = mapOf(
                                         "userId" to userId,
                                         "reportedAiText" to cleanAiText,
-                                        "subtitleContext" to currentSubtitleText,
+                                        "subtitleContext" to explainedLine,
                                         "timestamp" to com.google.firebase.firestore.FieldValue.serverTimestamp()
                                     )
                                     db.collection("ai_reports").add(reportData).await()
@@ -3152,63 +3117,26 @@ fun VideoPlayerScreen(playlist: List<Uri>, startIndex: Int, onDismissPlayer: () 
                 }
             }
         }
-        if (showRateUsDialog && !isInPipMode) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.6f))
-                    // FIX: This is the correct way to swallow background clicks in Compose
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) {},
-                contentAlignment = Alignment.Center
-            ) {
-                Column(
-                    modifier = Modifier
-                        .width(320.dp)
-                        .liquidGlass(RoundedCornerShape(32.dp))
-                        .padding(32.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Icon(Icons.Filled.Star, contentDescription = null, tint = Color(0xFFFFD700), modifier = Modifier.size(48.dp))
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    Text("Enjoying FluenScene?", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold, fontFamily = Comfortaa)
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    Text(
-                        "You've just completed 5 AI translations! If this app is helping you learn, please take 10 seconds to rate us 5 stars. It keeps the app free!",
-                        color = Color.White.copy(alpha = 0.8f), fontSize = 14.sp, textAlign = TextAlign.Center, fontFamily = Jakarta, lineHeight = 20.sp
-                    )
-                    Spacer(modifier = Modifier.height(24.dp))
-
-                    Button(
-                        onClick = {
-                            showRateUsDialog = false
-                            UserPreferences.setShouldShowRateUs(context, userId, false)
-                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=${context.packageName}"))
-                            try { context.startActivity(intent) }
-                            catch (e: Exception) { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=${context.packageName}"))) }
-                        },
-                        modifier = Modifier.fillMaxWidth().height(50.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = FluenSceneGreenSolid),
-                        shape = RoundedCornerShape(16.dp)
-                    ) {
-                        Text("Rate 5 Stars", color = Color.Black, fontWeight = FontWeight.Bold, fontFamily = Jakarta)
-                    }
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    TextButton(onClick = {
-                        showRateUsDialog = false
-                        UserPreferences.setShouldShowRateUs(context, userId, false)
-                    }) {
-                        Text("Maybe Later", color = Color.White.copy(alpha = 0.5f), fontFamily = Jakarta)
-                    }
-                }
-            }
+        playerError?.let { message ->
+            AlertDialog(
+                onDismissRequest = onDismissPlayer,
+                title = { Text("Can't play this video", color = Color.White, fontWeight = FontWeight.Bold, fontFamily = Comfortaa) },
+                text = { Text(message, color = Color.White, fontFamily = Jakarta) },
+                containerColor = Color(0xFF1E2924),
+                confirmButton = { TextButton(onClick = onDismissPlayer) { Text("Close", color = FluenSceneGreenSolid, fontWeight = FontWeight.Bold, fontFamily = Jakarta) } }
+            )
         }
+    }
+}
+
+@Composable
+private fun InsightAction(icon: ImageVector, label: String, onClick: () -> Unit) {
+    Column(
+        modifier = Modifier.clip(RoundedCornerShape(12.dp)).clickable(onClick = onClick).padding(horizontal = 14.dp, vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(icon, contentDescription = null, tint = FluenSceneGreenSolid, modifier = Modifier.size(24.dp))
+        Text(label, color = Color.White, fontSize = 12.sp, fontFamily = Jakarta)
     }
 }
 
@@ -3297,106 +3225,69 @@ fun VideoThumbnail(uri: Uri, videoId: Long, modifier: Modifier) {
     }
 }
 
-suspend fun getAiExplanation(subtitle: String, apiKey: String, userRegion: String, fluency: Int): String {
-    return withContext(Dispatchers.IO) {
-        val client = OkHttpClient.Builder()
-            .connectTimeout(90, TimeUnit.SECONDS)
-            .readTimeout(90, TimeUnit.SECONDS)
-            .writeTimeout(90, TimeUnit.SECONDS)
-            .build()
+/** Explaining the same line again costs nothing while the app stays open. */
+private val insightCache = java.util.concurrent.ConcurrentHashMap<String, String>()
 
-        val url = "https://api.groq.com/openai/v1/chat/completions"
-        val jsonPayloadObject = JSONObject().apply {
-            put("model", "openai/gpt-oss-20b")
-            put("temperature", 0.3)
+suspend fun getAiExplanation(context: Context, userId: String, subtitle: String, userRegion: String, fluency: Int): String {
+    val cacheKey = "$fluency|$userRegion|$subtitle"
+    insightCache[cacheKey]?.let { return it }
 
-            val levelInstruction = when (fluency) {
-                in 1..3 -> "CRITICAL: The user has low fluency. Use extremely basic vocabulary (A1-A2 level), very short sentences, and explain idioms literally. DO NOT overcomplicate."
-                in 4..7 -> "The user has intermediate fluency (B1-B2 level). Provide a clear, natural explanation without being overly simplistic."
-                else -> "The user has high fluency (C1-C2 level). Use advanced vocabulary, nuanced context, and explain the deep cultural or idiomatic structure."
-            }
-
-            val messagesArray = JSONArray().apply {
-                put(JSONObject().apply {
-                    put("role", "system")
-                    put("content", "You are an elite English language tutor built into a video player. The user is from $userRegion. Their fluency is $fluency out of 10. $levelInstruction \n\nCRITICAL OUTPUT FORMAT:\n1. English Explanation: Clean, direct context (under 3 short paragraphs).\n2. Native Translation: You MUST conclude with exactly two lines explaining the core meaning in the native regional language of $userRegion using its native script. Label it \"💡 Regional Context:\". Do NOT skip the native script translation.")
-                })
-                put(JSONObject().apply {
-                    put("role", "user")
-                    put("content", "Explain this subtitle in context: \"$subtitle\"")
-                })
-            }
-            put("messages", messagesArray)
-        }
-        val body = jsonPayloadObject.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
-
-        try {
-            val request = Request.Builder().url(url).addHeader("Authorization", "Bearer $apiKey").post(body).build()
-            val response = client.newCall(request).execute()
-            val responseData = response.body?.string()
-
-            if (response.isSuccessful && responseData != null) {
-                JSONObject(responseData).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
-            } else {
-                "Error communicating with context parser code: ${response.code}. Please ensure your custom API Key is valid."
-            }
-        } catch (e: Exception) {
-            "Network error parsing context. Try again."
-        }
+    val levelInstruction = when (fluency) {
+        in 1..3 -> "CRITICAL: The user has low fluency. Use extremely basic vocabulary (A1-A2 level), very short sentences, and explain idioms literally. DO NOT overcomplicate."
+        in 4..7 -> "The user has intermediate fluency (B1-B2 level). Provide a clear, natural explanation without being overly simplistic."
+        else -> "The user has high fluency (C1-C2 level). Use advanced vocabulary, nuanced context, and explain the deep cultural or idiomatic structure."
     }
-}
-
-suspend fun generateTextFromGroq(prompt: String, context: Context): String {
-    val customKey = UserPreferences.getApiKey(context, getUserIdFingerprint())
-    if (customKey.isBlank() || !customKey.startsWith("gsk_")) return "[]"
-
-    return withContext(Dispatchers.IO) {
-        val client = OkHttpClient.Builder()
-            .connectTimeout(90, TimeUnit.SECONDS)
-            .readTimeout(90, TimeUnit.SECONDS)
-            .writeTimeout(90, TimeUnit.SECONDS)
-            .build()
-
-        val url = "https://api.groq.com/openai/v1/chat/completions"
-        val jsonPayloadObject = JSONObject().apply {
-            put("model", "openai/gpt-oss-20b")
-            put("temperature", 0.3)
-            val messagesArray = JSONArray().apply {
-                put(JSONObject().apply {
-                    put("role", "user")
-                    put("content", prompt)
-                })
-            }
-            put("messages", messagesArray)
-        }
-        val body = jsonPayloadObject.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
-
-        try {
-            val request = Request.Builder().url(url).addHeader("Authorization", "Bearer $customKey").post(body).build()
-            val response = client.newCall(request).execute()
-            val responseData = response.body?.string()
-
-            if (response.isSuccessful && responseData != null) {
-                JSONObject(responseData).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
-            } else {
-                "[]"
-            }
-        } catch (e: Exception) {
-            "[]"
-        }
-    }
+    val system = "You are an elite English language tutor built into a video player. The user is from $userRegion. Their fluency is $fluency out of 10. $levelInstruction \n\nCRITICAL OUTPUT FORMAT:\n1. English Explanation: Clean, direct context (under 3 short paragraphs).\n2. Native Translation: You MUST conclude with exactly two lines explaining the core meaning in the native regional language of $userRegion using its native script. Label it \"💡 Regional Context:\". Do NOT skip the native script translation."
+    return AiEngine.chat(context, userId, "Explain this subtitle in context: \"$subtitle\"", system).also { insightCache[cacheKey] = it }
 }
 
 object UserPreferences {
     private const val PREFS_NAME = "FluenScenePrefs"
 
+    // The key lives in its own file, which backup_rules.xml keeps out of cloud backups.
+    private fun secrets(context: Context) = context.getSharedPreferences("FluenSceneSecrets", Context.MODE_PRIVATE)
+
     fun saveApiKey(context: Context, userId: String, apiKey: String) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putString("api_key_$userId", apiKey).apply()
+        secrets(context).edit().putString("api_key_$userId", apiKey.trim()).apply()
     }
 
     fun getApiKey(context: Context, userId: String): String {
-        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString("api_key_$userId", "") ?: ""
+        secrets(context).getString("api_key_$userId", null)?.let { return it }
+        // Versions up to 1.0.10 kept it with the other preferences.
+        val old = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val key = old.getString("api_key_$userId", null)?.trim() ?: return ""
+        saveApiKey(context, userId, key)
+        old.edit().remove("api_key_$userId").apply()
+        return key
     }
+
+    /** The learner has said they are an adult and agreed to send text and audio to Gemini. */
+    fun isFreeAiOn(context: Context, userId: String): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean("free_ai_$userId", false)
+
+    fun setFreeAiOn(context: Context, userId: String, on: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putBoolean("free_ai_$userId", on).apply()
+    }
+
+    fun getTodaysRecs(context: Context, userId: String): String {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return if (prefs.getLong("recs_day_$userId", -1L) == todayEpochDay()) prefs.getString("recs_$userId", "") ?: "" else ""
+    }
+
+    fun saveTodaysRecs(context: Context, userId: String, json: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putLong("recs_day_$userId", todayEpochDay()).putString("recs_$userId", json).apply()
+    }
+
+    fun getSubtitleSize(context: Context): Int =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getInt("subtitle_size", 16)
+
+    fun saveSubtitleSize(context: Context, size: Int) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putInt("subtitle_size", size).apply()
+    }
+
+    fun getSavedRegion(context: Context, userId: String): String =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString("user_region_$userId", "") ?: ""
 
     fun hasSeenSubTutorial(context: Context, userId: String): Boolean {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean("sub_tutorial_seen_$userId", false)
@@ -3413,6 +3304,8 @@ object UserPreferences {
             editor.remove(key)
         }
         editor.apply()
+        secrets(context).edit().remove("api_key_$userId").apply()
+        java.io.File(context.filesDir, "auto_subtitles").deleteRecursively()
     }
 
     fun saveRegion(context: Context, userId: String, region: String) {

@@ -13,125 +13,160 @@ import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
+/** [file] is null when no speech was found. [note] explains anything missing from an unfinished file. */
+class SubtitleResult(val file: File?, val isComplete: Boolean, val note: String? = null)
+
 /**
- * Generates SRT subtitles for local videos that don't already have an
- * embedded text track, using Groq's hosted Whisper transcription API -
- * the same Groq account/API key FluenScene already asks users to connect.
+ * Makes SRT subtitles for local videos without a text track, using Gemini through
+ * Firebase, or Groq's Whisper when the learner has added their own Groq key.
  *
- * Pipeline:
- *  1. The video's audio track is copied out in short chunks directly from
- *     the local file (MediaExtractor -> MediaMuxer, no re-encoding), since
- *     Groq's transcription endpoint caps uploads at 25MB (free tier) /
- *     100MB (dev tier) - too small for a whole movie's audio in one call.
- *  2. Each chunk (a small standalone .m4a file) is uploaded to
- *     https://api.groq.com/openai/v1/audio/transcriptions with
- *     response_format=verbose_json, which returns per-segment start/end/text.
- *  3. Segment timestamps are shifted by the chunk's real start time and
- *     written out as one combined .srt file.
- *  4. The .srt is cached in app-private storage, keyed by the video's URI,
- *     so a given video is only ever transcribed once.
+ * The audio track is copied out in short parts without re-encoding, because both
+ * services cap the size of an upload. Each finished part is saved, so a run that is
+ * interrupted or reaches a daily limit continues where it stopped.
  *
- * Uses INTERNET permission you already have declared (same as Firebase/Groq
- * calls elsewhere), so no manifest change is needed.
- *
- * Known limitation: extraction only re-containers the existing audio track,
- * it doesn't transcode it. That works for the large majority of MP4/MKV
- * files (AAC/MP3 audio), but a source track in a codec with no on-device
- * decoder (e.g. AC3/DTS on some devices) can fail to extract - generate()
- * simply returns null for that video in that case.
+ * Audio codecs that Android cannot put in an .m4a file, such as AC3 or DTS on many
+ * phones, cannot be read this way.
  */
 object AutoSubtitleGenerator {
 
-    // Keep chunks comfortably under Groq's 25MB free-tier upload limit.
-    // Safe to raise (e.g. 20-25 min) if the connected key is on Groq's dev tier (100MB).
-    private const val CHUNK_DURATION_MS = 6 * 60 * 1000L
+    // Under Groq's 25 MB free upload limit.
+    private const val GROQ_CHUNK_MS = 6 * 60 * 1000L
+    // Shorter, because Gemini's timing drifts on long audio and a request is capped at 20 MB.
+    private const val GEMINI_CHUNK_MS = 4 * 60 * 1000L
+    private const val GEMINI_MAX_BYTES = 14 * 1024 * 1024L
     private const val TRANSCRIPTION_MODEL = "whisper-large-v3-turbo"
 
-    /** Where a generated subtitle file for this video would live, whether or not it exists yet. */
-    fun getCachedSubtitleFile(context: Context, videoUri: Uri): File {
-        val dir = File(context.filesDir, "auto_subtitles").apply { mkdirs() }
-        val hash = MessageDigest.getInstance("SHA-256")
-            .digest(videoUri.toString().toByteArray())
-            .joinToString("") { "%02x".format(it) }
-        return File(dir, "$hash.srt")
+    private fun directory(context: Context) = File(context.filesDir, "auto_subtitles").apply { mkdirs() }
+
+    private fun hash(videoUri: Uri) = MessageDigest.getInstance("SHA-256")
+        .digest(videoUri.toString().toByteArray())
+        .joinToString("") { "%02x".format(it) }
+
+    /** Where the finished subtitles for this video would live, whether or not they exist yet. */
+    fun getCachedSubtitleFile(context: Context, videoUri: Uri): File = File(directory(context), "${hash(videoUri)}.srt")
+
+    private fun partialFiles(context: Context, videoUri: Uri): List<File> {
+        val prefix = "${hash(videoUri)}.until"
+        return directory(context).listFiles { file -> file.name.startsWith(prefix) }.orEmpty().toList()
     }
 
+    /** Subtitles from a run that has not reached the end of the video yet. */
+    fun getPartialSubtitleFile(context: Context, videoUri: Uri): File? =
+        partialFiles(context, videoUri).maxByOrNull { it.lastModified() }
+
     /**
-     * Runs the full pipeline and returns the finished .srt file, or null if
-     * nothing could be transcribed. Safe to call repeatedly - returns the
-     * cached result instantly on later calls for the same video.
-     *
-     * [onProgress] fires on a background thread before each chunk is sent;
-     * that's fine to write straight into Compose State from, no need to hop
-     * threads yourself.
+     * Returns the saved subtitles at once if they are finished. If something stops the run
+     * after at least one part, the result holds the subtitles so far. Throws [AiException]
+     * when it stops before that. [onProgress] is called on a background thread.
      */
     suspend fun generate(
         context: Context,
         videoUri: Uri,
-        apiKey: String,
+        userId: String,
         videoDurationMs: Long,
         onProgress: (chunkIndex: Int, totalChunks: Int) -> Unit
-    ): File? = withContext(Dispatchers.IO) {
+    ): SubtitleResult = withContext(Dispatchers.IO) {
         val outputFile = getCachedSubtitleFile(context, videoUri)
-        if (outputFile.exists() && outputFile.length() > 0) return@withContext outputFile
+        if (outputFile.exists() && outputFile.length() > 0) return@withContext SubtitleResult(outputFile, isComplete = true)
 
-        val totalChunks = ((videoDurationMs + CHUNK_DURATION_MS - 1) / CHUNK_DURATION_MS)
-            .toInt().coerceAtLeast(1)
+        val mode = AiEngine.mode(context, userId)
+        if (mode == AiMode.OFF) throw AiException("Turn on free AI in Settings first.")
+        val chunkMs = if (mode == AiMode.GROQ) GROQ_CHUNK_MS else GEMINI_CHUNK_MS
+        val totalChunks = ((videoDurationMs + chunkMs - 1) / chunkMs).toInt().coerceAtLeast(1)
 
-        val srtBuilder = StringBuilder()
-        var entryIndex = 1
+        val partsDir = File(directory(context), "${hash(videoUri)}_${mode.name.lowercase()}").apply { mkdirs() }
         val tempDir = File(context.cacheDir, "subtitle_chunks").apply { mkdirs() }
+        val segments = mutableListOf<TranscriptSegment>()
+        var declinedParts = 0
 
         try {
             for (chunk in 0 until totalChunks) {
                 onProgress(chunk + 1, totalChunks)
-
-                val startMs = chunk * CHUNK_DURATION_MS
-                val endMs = ((chunk + 1) * CHUNK_DURATION_MS).coerceAtMost(videoDurationMs)
-                val chunkFile = File(tempDir, "chunk_$chunk.m4a")
-
-                val actualOffsetMs = extractAudioChunk(context, videoUri, startMs, endMs, chunkFile)
-                if (actualOffsetMs == null || chunkFile.length() == 0L) {
-                    chunkFile.delete()
+                val savedPart = File(partsDir, "$chunk.json")
+                if (savedPart.exists()) {
+                    segments += readPart(savedPart)
                     continue
                 }
 
-                val segments = try {
-                    transcribeChunk(chunkFile, apiKey)
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                    emptyList()
+                val startMs = chunk * chunkMs
+                val endMs = (startMs + chunkMs).coerceAtMost(videoDurationMs)
+                val chunkFile = File(tempDir, "chunk_$chunk.m4a")
+                try {
+                    val offsetMs = extractAudioChunk(context, videoUri, startMs, endMs, chunkFile)
+                    if (offsetMs == null || chunkFile.length() == 0L) continue
+                    val heard = try {
+                        if (mode == AiMode.GROQ) transcribeWithGroq(chunkFile, UserPreferences.getApiKey(context, userId))
+                        else transcribeWithGemini(context, chunkFile, (endMs - startMs) / 1000)
+                    } catch (e: AiBlockedException) {
+                        // Asking again would be declined again, so the rest of the film goes on without this part.
+                        declinedParts++
+                        emptyList()
+                    } catch (e: java.io.IOException) {
+                        throw AiException("The connection dropped while making subtitles.")
+                    }
+                    val part = heard.map { it.copy(startSec = it.startSec + offsetMs / 1000.0, endSec = it.endSec + offsetMs / 1000.0) }
+                    writePart(savedPart, part)
+                    segments += part
                 } finally {
                     chunkFile.delete()
                 }
-
-                val offsetSec = actualOffsetMs / 1000.0
-                for (seg in segments) {
-                    val text = seg.text.trim()
-                    if (text.isEmpty()) continue
-                    srtBuilder.append(entryIndex).append('\n')
-                    srtBuilder.append(formatSrtTime(seg.startSec + offsetSec))
-                        .append(" --> ")
-                        .append(formatSrtTime(seg.endSec + offsetSec))
-                        .append('\n')
-                    srtBuilder.append(text).append("\n\n")
-                    entryIndex++
-                }
             }
+        } catch (e: AiException) {
+            if (segments.isEmpty()) throw e
+            val until = segments.last().endSec
+            val partial = File(directory(context), "${hash(videoUri)}.until${until.toInt()}.srt")
+            partial.writeText(toSrt(segments))
+            partialFiles(context, videoUri).filter { it != partial }.forEach { it.delete() }
+            return@withContext SubtitleResult(
+                partial, isComplete = false,
+                note = "Subtitles are ready up to ${formatSrtTime(until).substringBefore(',')}. ${e.message} Tap Continue later to finish."
+            )
         } finally {
             tempDir.deleteRecursively()
         }
 
-        if (entryIndex == 1) return@withContext null // nothing transcribed successfully
+        if (segments.isEmpty()) {
+            partsDir.deleteRecursively()
+            return@withContext SubtitleResult(null, isComplete = true)
+        }
+        outputFile.writeText(toSrt(segments))
+        partsDir.deleteRecursively()
+        partialFiles(context, videoUri).forEach { it.delete() }
+        SubtitleResult(
+            outputFile, isComplete = true,
+            note = if (declinedParts > 0) "Subtitles are ready, but the AI declined $declinedParts of $totalChunks parts." else null
+        )
+    }
 
-        outputFile.writeText(srtBuilder.toString())
-        outputFile
+    fun toSrt(segments: List<TranscriptSegment>): String = buildString {
+        segments.filter { it.text.isNotBlank() }.forEachIndexed { i, segment ->
+            append(i + 1).append('\n')
+            append(formatSrtTime(segment.startSec)).append(" --> ").append(formatSrtTime(segment.endSec)).append('\n')
+            append(segment.text.trim()).append("\n\n")
+        }
+    }
+
+    private fun writePart(file: File, segments: List<TranscriptSegment>) {
+        val json = JSONArray()
+        segments.forEach { json.put(JSONObject().put("start", it.startSec).put("end", it.endSec).put("text", it.text)) }
+        // Renamed into place, so a closed app never leaves half a part behind.
+        val temp = File(file.path + ".tmp")
+        temp.writeText(json.toString())
+        temp.renameTo(file)
+    }
+
+    private fun readPart(file: File): List<TranscriptSegment> {
+        val json = JSONArray(file.readText())
+        return (0 until json.length()).map { i ->
+            json.getJSONObject(i).let { TranscriptSegment(it.getDouble("start"), it.getDouble("end"), it.getString("text")) }
+        }
     }
 
     /**
@@ -208,9 +243,16 @@ object AutoSubtitleGenerator {
         }
     }
 
-    private data class TranscriptSegment(val startSec: Double, val endSec: Double, val text: String)
+    private suspend fun transcribeWithGemini(context: Context, audioFile: File, seconds: Long): List<TranscriptSegment> {
+        if (AiAllowance.subtitleSecondsLeft(context) == 0) {
+            throw AiLimitException("You have used today's ${AiConfig.dailySubtitleMinutes} free minutes.")
+        }
+        if (audioFile.length() > GEMINI_MAX_BYTES) throw AiException("This video's audio is too large for the free AI.")
+        return GeminiClient.transcribe(audioFile.readBytes(), seconds.toDouble())
+            .also { AiAllowance.recordSubtitles(context, seconds.toInt()) }
+    }
 
-    private suspend fun transcribeChunk(audioFile: File, apiKey: String): List<TranscriptSegment> =
+    private suspend fun transcribeWithGroq(audioFile: File, apiKey: String): List<TranscriptSegment> =
         withContext(Dispatchers.IO) {
             val client = OkHttpClient.Builder()
                 .connectTimeout(120, TimeUnit.SECONDS)
@@ -237,9 +279,7 @@ object AutoSubtitleGenerator {
 
             val response = client.newCall(request).execute()
             val bodyStr = response.body?.string()
-            if (!response.isSuccessful || bodyStr == null) {
-                return@withContext emptyList()
-            }
+            if (!response.isSuccessful || bodyStr == null) throw AiException(groqErrorMessage(response.code))
 
             val json = JSONObject(bodyStr)
             val segmentsArray = json.optJSONArray("segments") ?: return@withContext emptyList()
